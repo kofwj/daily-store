@@ -2737,7 +2737,7 @@ def test_pool_claim_routes_multi_store_requires_target(client):
         data={"imei": "860000000002111", "action": "已办", "biz_type": "直降合约"},
         follow_redirects=True,
     )
-    assert "选「本店代办」" in resp.get_data(as_text=True)
+    assert "先在行里选记到哪家店" in resp.get_data(as_text=True)
     with db.get_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 0
 
@@ -3269,3 +3269,138 @@ def test_admin_first_card_excludes_pending(client):
     admin = client.get("/imei/admin").get_data(as_text=True)
     assert "今天要办" in admin
     assert "1 台待激活" in admin
+
+
+# ---- 顾问空缺池（V0.4.18）：本账号有顾问的店，替本城**没有顾问**的店代报 ----
+
+
+def _set_advisor(*codes, on=True):
+    """挂/摘运营商顾问：`stores.has_advisor` 是顾问空缺池的唯一准入判据。"""
+    with db.get_db() as conn:
+        for code in codes:
+            conn.execute(
+                "UPDATE stores SET has_advisor=?, advisor_name=? WHERE code=?",
+                (1 if on else 0, "顾问甲" if on else "", code),
+            )
+
+
+def _gap_imeis(cities):
+    with db.get_db() as conn:
+        return {r["imei"] for r in db_imei.pool_rows(conn, source="gap", cities=cities)}
+
+
+def test_gap_pool_shows_same_city_advisorless_store_rows(client):
+    """有顾问的店能看到本城没有顾问的店的已售串码，且操作区给的是「认领代办」。"""
+    _login(client)
+    _upload(client, _row("860000000003001", BETA))
+    _set_advisor("store-alpha")
+    _login(client, "alpha")
+    assert _gap_imeis(["示例市"]) == {"860000000003001"}
+    html = client.get("/imei/pool?tab=gap").get_data(as_text=True)
+    assert "顾问空缺" in html
+    assert BETA in html  # 汇总表按归属门店分组，别人的店名照实显示
+    detail = client.get(f"/imei/pool?tab=gap&store={BETA}").get_data(as_text=True)
+    assert "860000000003001" in detail
+    assert "认领代办" in detail
+
+
+def test_gap_pool_hides_rows_of_stores_that_have_advisor(client):
+    """有顾问的店自己的机器不进顾问空缺池（那两个池子互不重叠）。"""
+    _login(client)
+    _upload(client, _row("860000000003011", BETA))
+    _set_advisor("store-alpha", "store-beta")
+    _login(client, "alpha")
+    assert _gap_imeis(["示例市"]) == set()
+    html = client.get("/imei/pool?tab=gap").get_data(as_text=True)
+    assert "现在没有顾问空缺的机器" in html
+
+
+def test_gap_pool_is_city_isolated(client, monkeypatch):
+    """别城的无顾问店不进本城账号的顾问空缺池（跨城只给管理员）。"""
+    monkeypatch.setenv("STORE_DAILY_IMEI_IN_CITIES", "示例市,邻市")
+    delta = "示例市丁路vivo体验店"  # 门店 city=邻市（名字带示例市，用 city 列判）
+    _login(client)
+    _upload(client, _row("860000000003021", BETA), _row("860000000003022", delta))
+    _set_advisor("store-alpha")
+    _login(client, "alpha")
+    assert _gap_imeis(["示例市"]) == {"860000000003021"}
+    detail = client.get(f"/imei/pool?tab=gap&store={delta}").get_data(as_text=True)
+    assert "860000000003022" not in detail
+
+
+def test_gap_tab_stays_shut_without_advisor_store(client):
+    """账号一家有顾问的店都没有 → 不给这个 tab（回落共享池，下拉里也没有这项）。"""
+    _set_advisor("store-alpha", on=False)
+    _login(client, "alpha")
+    html = client.get("/imei/pool?tab=gap").get_data(as_text=True)
+    assert "顾问空缺（" not in html
+    assert "在库待售" in html
+
+
+def test_gap_pool_admin_sees_every_city(client, monkeypatch):
+    """管理员不受城市限制（`advisor_cities` 返回 None）。"""
+    monkeypatch.setenv("STORE_DAILY_IMEI_IN_CITIES", "示例市,邻市")
+    delta = "示例市丁路vivo体验店"
+    _login(client)
+    _upload(client, _row("860000000003031", BETA), _row("860000000003032", delta))
+    assert {"860000000003031", "860000000003032"} <= _gap_imeis(None)
+    html = client.get("/imei/pool?tab=gap").get_data(as_text=True)
+    assert delta in html  # 管理员看得到别城的无顾问店
+    detail = client.get(f"/imei/pool?tab=gap&store={delta}").get_data(as_text=True)
+    assert "860000000003032" in detail
+
+
+def test_gap_pool_counts_stores_without_profile(client):
+    """档案里没有的店算「没有顾问」：按 POS 店名分组，不塌成一行「未登记」。"""
+    _login(client)
+    # 带上「市」列：判不出城市的行按既有口径只对管理员可见（这里要让 alpha 看得到）
+    head = CSV_HEAD.rstrip("\n") + ",市\n"
+    body = "860000000003041,不存在的店,Y600 Pro,小李,2026-10-29,4,3,D3-6,确认未办,无,,示例市\n"
+    client.post(
+        "/imei/import",
+        data={
+            "csv_file": (BytesIO((head + body).encode("utf-8")), "todo.csv"),
+            "asof": "2026-11-02",
+            "import_mode": "incremental",
+        },
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+    _set_advisor("store-alpha")
+    _login(client, "alpha")
+    html = client.get("/imei/pool?tab=gap").get_data(as_text=True)
+    assert "不存在的店" in html
+    detail = client.get("/imei/pool?tab=gap&store=不存在的店").get_data(as_text=True)
+    assert "860000000003041" in detail
+
+
+def test_gap_claim_writes_to_own_store_and_closes_other_store_row(client):
+    """认领代报：结论记在代报店名下，原店那行随即出池，锁表只有一条。"""
+    _login(client)
+    _upload(client, _row("860000000003051", BETA))
+    _set_advisor("store-alpha")
+    alpha_id, beta_id = _store_id("store-alpha"), _store_id("store-beta")
+    _login(client, "alpha")
+    resp = client.post(
+        "/imei/report",
+        data={"imei": "860000000003051", "action": "已办", "biz_type": "直降合约"},
+        follow_redirects=True,
+    )
+    assert "顾问空缺 · 本店代报" in resp.get_data(as_text=True)
+    with db.get_db() as conn:
+        rep = conn.execute(
+            "SELECT store_id FROM imei_reports WHERE imei=?", ("860000000003051",)
+        ).fetchone()
+        assert rep["store_id"] == alpha_id  # 结论记在代报店，不记在原店
+        locks = conn.execute(
+            "SELECT claim_store_id FROM imei_pool_lock WHERE imei=?", ("860000000003051",)
+        ).fetchall()
+        assert len(locks) == 1 and locks[0]["claim_store_id"] == alpha_id
+        # 原店的待办行没被改写（下一份全量清单会按 POS 结果覆盖 store_id，锁表才是审计事实）
+        assert (
+            conn.execute(
+                "SELECT store_id FROM imei_todo WHERE imei=?", ("860000000003051",)
+            ).fetchone()[0]
+            == beta_id
+        )
+        assert db_imei.pool_rows(conn, source="gap", cities=["示例市"]) == []

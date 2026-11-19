@@ -8,6 +8,8 @@
     <p class="muted">
       {% if tab == 'unmapped' %}
       待建店待办（销售门店还没建账号）· 共 {{ total }} 台 / {{ stores|length }} 家店
+      {% elif tab == 'gap' %}
+      顾问空缺（本城没有运营商顾问的门店，含待建店）· 共 {{ total }} 台 / {{ stores|length }} 家店
       {% else %}
       共享池里还没卖掉的顺差机器（按城市隔离，只看本城） · 共 {{ total }} 台 / {{ stores|length }} 家店
       {% endif %}
@@ -18,8 +20,11 @@
     <label class="filter">
       <span>视图</span>
       <select name="tab" onchange="this.form.submit()">
-        <option value="stock" {{ 'selected' if tab != 'unmapped' }}>在库待售（{{ cards.pool }} 台）</option>
+        <option value="stock" {{ 'selected' if tab not in ('unmapped', 'gap') }}>在库待售（{{ cards.pool }} 台）</option>
         <option value="unmapped" {{ 'selected' if tab == 'unmapped' }}>待建店待办（{{ cards.pool_unmapped }} 台）</option>
+        {% if can_gap %}
+        <option value="gap" {{ 'selected' if tab == 'gap' }}>顾问空缺（{{ gap_n }} 台）</option>
+        {% endif %}
       </select>
     </label>
     <a class="btn ghost" href="{{ url_for('imei_page') }}">回串码待办</a>
@@ -33,6 +38,14 @@
   超期的照常能办，页面上只标「已过 7 天窗口」提示，不拦。
   <br><span class="muted">待建店不计入「串码待办」页头的已售未办/逾期统计（那些只算已建档门店）。</span>
 </p>
+{% elif tab == 'gap' %}
+<p class="flash-inline warn">
+  这些机器已经卖了，但归属门店<strong>没有运营商顾问</strong>，没人接手，就先攒在池子里。
+  <strong>办的人算功</strong>：串码在移动库里能查到，就在行里选「记到哪家店」（一般选本店）直接提交，
+  结论记到所选门店名下，原门店那一行同时变成已办、随即出池。
+  超期的照常能办，页面上只标「已过 7 天窗口」提示，不拦。
+  <br><span class="muted">同一地市内共享（跨城要管理员）；同一个串码同一时间只能被一家店认领，别人提交时会被拦下。</span>
+</p>
 {% else %}
 <p class="flash-inline warn">
   池子是共享的：机器登记在 A 店，B 店也能卖（串码会跨店调拨）。
@@ -44,6 +57,8 @@
 {% if not stores %}
 {% if tab == 'unmapped' %}
 <p class="muted">现在没有待建店的机器。台账里出现「门店档案里没有」的行时，这里会自动填上。</p>
+{% elif tab == 'gap' %}
+<p class="muted">现在没有顾问空缺的机器 —— 本城每家店都配了运营商顾问，手上没有积压。</p>
 {% else %}
 <p class="muted">池子是空的。导入一份库存明细（含「串码标签」列）就会填上。</p>
 {% endif %}
@@ -53,6 +68,8 @@
     <thead>
       {% if tab == 'unmapped' %}
       <tr><th>原售出店（POS）</th><th>待办</th><th>主要机型</th><th></th></tr>
+      {% elif tab == 'gap' %}
+      <tr><th>归属门店（没有顾问）</th><th>待办</th><th>主要机型</th><th>区域经理</th><th></th></tr>
       {% else %}
       <tr><th>库存登记门店</th><th>在库待售</th><th>主要机型</th><th></th></tr>
       {% endif %}
@@ -60,12 +77,13 @@
     <tbody>
       {% for s in stores %}
       <tr>
-        <td>{{ (s.own_store if tab != 'unmapped' else s.dispatch_store) or '未登记' }}</td>
+        <td>{{ (s.dispatch_store if tab == 'unmapped' else s.own_store) or '未登记' }}</td>
         <td class="num">{{ s.n }} 台</td>
         <td class="muted">
           {% for m in s.models %}{{ m.model }} ×{{ m.n }}{% if not loop.last %} · {% endif %}{% endfor %}
         </td>
-        <td><a href="{{ url_for('imei_pool', store=(s.own_store if tab != 'unmapped' else s.dispatch_store), by=by, tab=tab) }}">看看这 {{ s.n }} 台</a></td>
+        {% if tab == 'gap' %}<td class="muted">{{ s.area_manager or '—' }}</td>{% endif %}
+        <td><a href="{{ url_for('imei_pool', store=(s.dispatch_store if tab == 'unmapped' else s.own_store), by=by, tab=tab) }}">看看这 {{ s.n }} 台</a></td>
       </tr>
       {% endfor %}
     </tbody>
@@ -75,7 +93,7 @@
 <div class="page-head">
   <div class="page-title">
     <h2>{{ one }}</h2>
-    <p class="muted">{{ shown }} 台{% if tab == 'unmapped' %}待建店待办{% else %}在库待售{% endif %}</p>
+    <p class="muted">{{ shown }} 台{% if tab == 'unmapped' %}待建店待办{% elif tab == 'gap' %}顾问空缺{% else %}在库待售{% endif %}</p>
   </div>
   <form method="get" class="page-filters">
     <input type="hidden" name="tab" value="{{ tab }}">
@@ -85,7 +103,7 @@
 
 {% if not groups %}
 <p class="muted">
-  {% if tab == 'unmapped' %}这家店没有待建店的机器。{% else %}这家店没有在库的顺差机器。{% endif %}
+  {% if tab == 'unmapped' %}这家店没有待建店的机器。{% elif tab == 'gap' %}这家店没有顾问空缺的机器。{% else %}这家店没有在库的顺差机器。{% endif %}
 </p>
 {% endif %}
 
@@ -94,16 +112,24 @@
   {% if group.key %}<h2>{{ group.key }} <span class="muted">{{ group.rows|length }} 台</span></h2>{% endif %}
   <div class="report-table-scroll">
     <table class="data report-grid imei-grid">
-      {% if tab == 'unmapped' %}
+      {% if tab in ('unmapped', 'gap') %}
       <thead>
+        {% if tab == 'unmapped' %}
         <tr><th>机型</th><th>串码</th><th>原售出店</th><th>售出日</th><th>剩余</th><th>数据标记</th><th>操作</th></tr>
+        {% else %}
+        <tr><th>机型</th><th>串码</th><th>归属门店（没有顾问）</th><th>售出日</th><th>剩余</th><th>数据标记</th><th>操作</th></tr>
+        {% endif %}
       </thead>
       <tbody>
         {% for row in group.rows %}
         <tr>
           <td class="col-model">{{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}</td>
           <td class="num">{{ row.imei }}</td>
-          <td>{{ row.dispatch_store or row.sold_store or '—' }}</td>
+          <td>
+            {% if tab == 'unmapped' %}{{ row.dispatch_store or row.sold_store or '—' }}
+            {% else %}{{ row.own_store or row.dispatch_store or '—' }}{% if row.area_manager %}<div class="muted">{{ row.area_manager }}</div>{% endif %}
+            {% endif %}
+          </td>
           <td class="num">{{ (row.sold_day or '')[:10] }}</td>
           <td class="num {{ 'neg' if row.remain_eff < 0 else '' }}">
             {% if row.remain_eff < 0 %}
@@ -122,11 +148,14 @@
           <td class="col-act">
             {% if can_write %}
             <details class="imei-report">
-              <summary>本店代办</summary>
+              <summary>{% if tab == 'gap' %}认领代办{% else %}本店代办{% endif %}</summary>
               <form method="post" action="{{ url_for('imei_report') }}" enctype="multipart/form-data" class="imei-report-form">
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="imei" value="{{ row.imei }}">
                 <input type="hidden" name="back" value="{{ request.full_path }}">
+                {% if tab == 'gap' %}
+                <p class="muted">这台挂在「{{ row.own_store or row.dispatch_store }}」名下：提交后结论记到所选门店，原门店那行同时变成已办、随即出池。</p>
+                {% endif %}
                 {% if target_stores|length > 1 %}
                 <select name="target_store_id" required>
                   <option value="" selected disabled>记到哪家店（本店代办，必选）</option>
@@ -177,7 +206,7 @@
 </div>
 {% endfor %}
 {% endif %}
-{% if tab == 'unmapped' and can_write %}
+{% if tab in ('unmapped', 'gap') and can_write %}
 <script>
 (function () {
   var NEEDS = {{ needs_evidence|tojson }};

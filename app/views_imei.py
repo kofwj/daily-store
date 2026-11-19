@@ -66,8 +66,9 @@ def _carryover_scope(value: str) -> str:
 
 
 def _pool_tab(value: str) -> str:
-    """串码池的 tab：stock（默认＝原有在库视图）/ unmapped（待建店待办），其他值当 stock。"""
-    return "unmapped" if value == "unmapped" else "stock"
+    """串码池的 tab：stock（默认＝原有在库视图）/ unmapped（待建店待办）/ gap（顾问空缺池），
+    其他值当 stock。"""
+    return value if value in ("unmapped", "gap") else "stock"
 
 
 def _to_rgb(im: Any) -> Any:
@@ -154,7 +155,7 @@ def _claim_target_store(conn, raw: str, back: str) -> Optional[int]:
         return store_id
     if len(ids) == 1:
         return ids[0]
-    flash("这条是待建店（销售门店还没建账号），先在行里选「本店代办」要记到哪家店", "error")
+    flash("这条不是你店的机器，先在行里选记到哪家店（本店代办）再提交", "error")
     return None
 
 def _group_by_store(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -645,10 +646,12 @@ def register_imei(app) -> None:
     def imei_report():
         """门店自报一条。
 
-        两类行：
-        - 已建档行（`imei_todo.store_id` 有值）：只写自己店，**忽略** `target_store_id`（防改派）；
+        三类行（`_can_write` 之外按行判权，判不过一律 403，绝不静默落到别家店）：
+        - 已建档行且是本店的（`imei_todo.store_id` 有值）：只写自己店，**忽略** `target_store_id`；
         - 待建店池子行（`store_id IS NULL`）：读 `target_store_id`（代办店）→ 先抢
-          `imei_pool_lock` 再写自报，两者同一事务。**不判断任何日期/天数**（超期照常能办）。
+          `imei_pool_lock` 再写自报，两者同一事务；
+        - 顾问空缺池行（归属门店没有运营商顾问、同城）：本账号有顾问店即放行，走上面同一条
+          抢锁+代报路径，结论记在**代报店**名下。**不判断任何日期/天数**（超期照常能办）。
         """
         imei = (request.form.get("imei") or "").strip()
         action = (request.form.get("action") or "").strip()
@@ -672,6 +675,7 @@ def register_imei(app) -> None:
                 flash("这条串码不在清单里，刷新后再试", "error")
                 return redirect(back)
             pool_row = None
+            pool_source = "unmapped"
             if row["store_id"] is None:
                 pool_row = db_imei.pool_open_row(conn, imei)
                 if pool_row is None:
@@ -686,8 +690,18 @@ def register_imei(app) -> None:
             else:
                 store_id = int(row["store_id"])
                 if not db.user_can_access_store(conn, g.user, store_id):
-                    # 写路径不静默落到别家店：宁可拒绝，也不能把结论记到别的店
-                    return Response("forbidden", status=403)
+                    # 不是本店的机器。顾问空缺池是唯一例外：那家店没有运营商顾问，
+                    # 本账号有顾问店、且同城 → 允许认领代报（结论记在代报店名下，原店立刻看到已办）。
+                    pool_row = db_imei.gap_open_row(conn, imei, g.user)
+                    if pool_row is None:
+                        # 写路径不静默落到别家店：宁可拒绝，也不能把结论记到别的店
+                        return Response("forbidden", status=403)
+                    pool_source = "gap"
+                    store_id = _claim_target_store(conn, target_raw, back)
+                    if store_id is None:
+                        return redirect(back)
+                    if not db.user_can_access_store(conn, g.user, store_id):
+                        return Response("forbidden", status=403)
             decl_note: dict = {}
             upload = request.files.get("photo")
             has_photo = upload is not None and bool(upload.filename)
@@ -728,6 +742,7 @@ def register_imei(app) -> None:
                         claim_store_id=store_id,
                         action=action,
                         user_id=g.user["id"],
+                        source=pool_source,
                     )
                     report_id = db_imei.add_report(
                         conn,
@@ -776,7 +791,9 @@ def register_imei(app) -> None:
         suffix = f" · {norm_biz}" if norm_biz else ""
         if decl_note and decl_note.get("created") and int(decl_note.get("rebate_cents") or 0) > 0:
             suffix += f" · 已记让利垫资待核 {db_decl.cents_text(decl_note['rebate_cents'])} 元"
-        if pool_row is not None:
+        if pool_row is not None and pool_source == "gap":
+            flash(f"已记下：{imei[-6:]} → {action}{suffix}（顾问空缺 · 本店代报）", "ok")
+        elif pool_row is not None:
             flash(f"已记下：{imei[-6:]} → {action}{suffix}（待建店 · 本店代办）", "ok")
         else:
             flash(f"已记下：{imei[-6:]} → {action}{suffix}", "ok")
@@ -999,6 +1016,8 @@ def register_imei(app) -> None:
 
         现在只回答「有什么」，不做调拨、不做推荐——调拨走线下审批。
         V0.4.16：按账号可见城市隔离（泰州账号只看到泰州，管理员看全部）。
+        V0.4.18：第三个 tab「顾问空缺」—— 有运营商顾问的门店看本城**没有顾问**的门店
+        （含待建店）还没结案的已售串码，可以认领代报（写权限在 `/imei/report` 里判）。
         """
         group_key = (request.args.get("by") or "store").strip()
         one = (request.args.get("store") or "").strip()
@@ -1007,12 +1026,26 @@ def register_imei(app) -> None:
             if not db_imei.user_in_imei_scope(conn, g.user):
                 return Response("forbidden", status=403)
             cities = db_imei.user_cities(conn, g.user)
+            # 顾问空缺池的准入：账号里得有一家「有运营商顾问」的门店（管理员不受限）
+            gap_cities = db_imei.advisor_cities(conn, g.user)
+            can_gap = gap_cities is None or bool(gap_cities)
+            if tab == "gap" and not can_gap:
+                tab = "stock"
+            gap_stores = (
+                db_imei.pool_summary(conn, source="gap", cities=gap_cities) if can_gap else []
+            )
             if tab == "unmapped":
                 # 待建店待办：不分店也能看全池（不按 scope 过滤），"按店"分组用 dispatch_store
                 rows = db_imei.pool_rows(
                     conn, own_store=one, source="unmapped", cities=cities
                 )
                 stores = db_imei.pool_summary(conn, source="unmapped", cities=cities)
+            elif tab == "gap":
+                # 顾问空缺：池子按「有顾问店」的所在地市给，分组用归属门店
+                rows = db_imei.pool_rows(
+                    conn, own_store=one, source="gap", cities=gap_cities
+                )
+                stores = gap_stores
             else:
                 rows = db_imei.pool_rows(conn, own_store=one, cities=cities) if one else []
                 stores = db_imei.pool_summary(conn, cities=cities)
@@ -1023,6 +1056,8 @@ def register_imei(app) -> None:
         for row in rows:
             if tab == "unmapped":
                 key = (row.get("dispatch_store") or "未登记") if group_key != "model" else (row["model"] or "未登记")
+            elif tab == "gap":
+                key = (row.get("own_store") or "") if group_key != "model" else (row["model"] or "未登记")
             else:
                 key = (row["model"] or "未登记") if group_key == "model" else ""
             group = by_key.get(key)
@@ -1042,6 +1077,8 @@ def register_imei(app) -> None:
             total=total,
             shown=len(rows),
             tab=tab,
+            gap_n=sum(s["n"] for s in gap_stores),
+            can_gap=can_gap,
             target_stores=target_stores,
             actions=db_imei.ACTIONS,
             biz_choices=db_imei.BIZ_CHOICES,

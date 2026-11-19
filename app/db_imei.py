@@ -1169,6 +1169,30 @@ def user_cities(conn: sqlite3.Connection, user: Any) -> Optional[List[str]]:
     return cities
 
 
+def advisor_cities(conn: sqlite3.Connection, user: Any) -> Optional[List[str]]:
+    """账号能「替人办事」的城市：只算**有运营商顾问**的门店所在地市（顾问空缺池的准入）。
+
+    - `None` = 管理员，池子不按城过滤；
+    - `[]` = 一家有顾问的店都没绑 → 这个 tab 根本不给它开（没有顾问的店只能看自己店的待办，
+      不替别的无顾问店做主）；
+    - 有顾问的门店之间按**地市**互相帮忙，跨城仍然只有管理员看得到（与 V0.4.16 城市隔离一致）。
+    """
+    if user is None:
+        return []
+    if user["role"] == "admin":
+        return None
+    from .db_stores import list_user_stores
+
+    cities: List[str] = []
+    for store in list_user_stores(conn, user):
+        if not int(store["has_advisor"] or 0):
+            continue
+        label = city_label(store["city"] or "")
+        if label and label not in cities:
+            cities.append(label)
+    return cities
+
+
 def user_in_imei_scope(conn: sqlite3.Connection, user: Any) -> bool:
     """账号能不能进顺差串码待办（导航显示 + 四个路由的准入）。
 
@@ -2698,6 +2722,29 @@ def _unmapped_where() -> Tuple[str, List[Any]]:
     )
     return sql, [STATUS_SOLD, *CLOSED_STATES, *CLOSED_STATES]
 
+# 「归属门店没有运营商顾问」的行：待建店（store_id IS NULL）算没有顾问（2026-11-19 拍板 ——
+# 连账号都没建，更没人盯）。用子查询而不是 join，是为了让谓词自带判定，调用方只管 alias `t`。
+_NO_ADVISOR_ROWS = (
+    "(t.store_id IS NULL OR t.store_id IN"
+    " (SELECT id FROM stores WHERE COALESCE(has_advisor,0)=0))"
+)
+
+
+def _advisor_gap_where() -> Tuple[str, List[Any]]:
+    """顾问空缺池（`source='gap'`）的谓词（唯一来源）。
+
+    已售 + 归属门店没有运营商顾问（含待建店）+ 台账与最新自报都还没结案。
+    未结案判据与 `_unmapped_where()` 同一套，所以办完立刻出池，台数不会和 `/imei` 各说各话。
+    """
+    marks = ",".join("?" * len(CLOSED_STATES))
+    sql = (
+        "t.seen=1 AND t.status=? AND "
+        + _NO_ADVISOR_ROWS
+        + f" AND {_ledger_state_sql()} NOT IN ({marks})"
+        + f" AND COALESCE(r.action,'') NOT IN ({marks})"
+    )
+    return sql, [STATUS_SOLD, *CLOSED_STATES, *CLOSED_STATES]
+
 
 # 每台 IMEI 的「最后一条自报」——但只算**这台机器当前这次售出之后**的。
 # 退货回池后再次售出（二销）时，首销那次留下的「已退货」自报会把二销待办永久屏蔽，
@@ -2727,11 +2774,64 @@ def pool_summary(
 
     - `source='stock'`（默认）：在库未售的顺差机，按**库存登记门店**（own_store）分组；
     - `source='unmapped'`：待建店待办（已售但门店档案里没有），按 **dispatch_store**
-      （POS 销售店名）分组——已售行的 `own_store` 全是空串，按它分组会塌成一行「未登记」。
+      （POS 销售店名）分组——已售行的 `own_store` 全是空串，按它分组会塌成一行「未登记」；
+    - `source='gap'`：顾问空缺池（已售 + 归属门店没有运营商顾问，含待建店 + 未结案），
+      按**归属门店**分组；待建店的 `s.name` 是空串，回落到 `dispatch_store`（POS 店名）——
+      否则南通 10 家 + 泰州 15 家待建店会在同一张表里塌成一行「未登记」。
 
     `cities`：按账号可见城市过滤（None = 管理员看全部，V0.4.16 泰州开放后必传）。
     """
     ensure(conn)
+    if source == "gap":
+        where, pool_params = _advisor_gap_where()
+        city_sql, city_params = _city_filter_sql("t", cities)
+        where = where + city_sql
+        pool_params = [*pool_params, *city_params]
+        rows = list(
+            conn.execute(
+                _LATEST_R_CTE
+                + f"""
+                SELECT COALESCE(NULLIF(s.name,''), t.dispatch_store) AS grp, COUNT(*) AS n,
+                       COUNT(DISTINCT CASE WHEN t.model<>'' THEN t.model END) AS models,
+                       MAX(COALESCE(s.area_manager,'')) AS area_manager,
+                       MAX(COALESCE(s.id,0)) AS store_id
+                FROM imei_todo t
+                LEFT JOIN latest_r r ON r.imei = t.imei
+                LEFT JOIN stores s ON s.id = t.store_id
+                WHERE {where}
+                GROUP BY COALESCE(NULLIF(s.name,''), t.dispatch_store) ORDER BY n DESC
+                """,
+                pool_params,
+            )
+        )
+        gap_seg: Dict[str, List[Dict[str, Any]]] = {}
+        for row in conn.execute(
+            _LATEST_R_CTE
+            + f"""
+            SELECT COALESCE(NULLIF(s.name,''), t.dispatch_store) AS grp, t.model, COUNT(*) AS n
+            FROM imei_todo t
+            LEFT JOIN latest_r r ON r.imei = t.imei
+            LEFT JOIN stores s ON s.id = t.store_id
+            WHERE {where}
+            GROUP BY COALESCE(NULLIF(s.name,''), t.dispatch_store), t.model
+            ORDER BY COALESCE(NULLIF(s.name,''), t.dispatch_store), n DESC
+            """,
+            pool_params,
+        ):
+            bucket = gap_seg.setdefault(row["grp"] or "", [])
+            if len(bucket) < 3:
+                bucket.append({"model": row["model"] or "未登记", "n": row["n"]})
+        return [
+            {
+                "own_store": row["grp"],
+                "dispatch_store": row["grp"],
+                "store_id": row["store_id"],
+                "area_manager": row["area_manager"],
+                "n": row["n"],
+                "models": gap_seg.get(row["grp"] or "", []),
+            }
+            for row in rows
+        ]
     if source == "unmapped":
         where, pool_params = _unmapped_where()
         city_sql, city_params = _city_filter_sql("t", cities)
@@ -2833,6 +2933,37 @@ def pool_rows(
     泰州账号只看到泰州的机器，南通只看到南通的；跨城调拨留给管理员。
     """
     ensure(conn)
+    if source == "gap":
+        where, pool_params = _advisor_gap_where()
+        city_sql, city_params = _city_filter_sql("t", cities)
+        where = where + city_sql
+        pool_params = [*pool_params, *city_params]
+        sql = (
+            _LATEST_R_CTE
+            + f"""
+            SELECT t.imei, t.model, t.sp, t.sold_store, t.dispatch_store, t.sold_day,
+                   t.age_days, t.remain_days, t.stage, t.state, t.data_flag, t.user_type,
+                   t.manual_activated_at, t.asof, t.status, t.rule_ver, t.city, t.store_id,
+                   COALESCE(NULLIF(s.name,''), t.dispatch_store, '') AS own_store,
+                   COALESCE(s.short_name,'') AS store_short,
+                   COALESCE(s.area_manager,'') AS area_manager,
+                   r.action AS report_action, r.created_at AS report_at,
+                   u.display_name AS reporter
+            FROM imei_todo t
+            LEFT JOIN latest_r r ON r.imei = t.imei
+            LEFT JOIN users u ON u.id = r.user_id
+            LEFT JOIN stores s ON s.id = t.store_id
+            WHERE {where}
+            ORDER BY t.remain_days, COALESCE(NULLIF(s.name,''), t.dispatch_store, ''), t.imei
+            """
+        )
+        if own_store:
+            sql = sql.replace("ORDER BY", "AND COALESCE(NULLIF(s.name,''), t.dispatch_store, '')=? ORDER BY")
+            pool_params = [*pool_params, own_store]
+        if limit:
+            sql += " LIMIT ?"
+            pool_params = [*pool_params, int(limit)]
+        return enrich([dict(row) for row in conn.execute(sql, pool_params)])
     if source == "unmapped":
         where, pool_params = _unmapped_where()
         city_sql, city_params = _city_filter_sql("t", cities)
@@ -3067,13 +3198,18 @@ def add_report(
     return int(cur.lastrowid or 0)
 
 
-def pool_open_row(conn: sqlite3.Connection, imei: str) -> Optional[Dict[str, Any]]:
-    """按 IMEI 取一条**待建店池子行**（`store_id IS NULL` + 已售 + 未办）；不在池子返回 None。
+def pool_open_row(
+    conn: sqlite3.Connection, imei: str, *, source: str = "unmapped"
+) -> Optional[Dict[str, Any]]:
+    """按 IMEI 取一条**池子行**；不在池子里返回 None（`source` 决定是哪个池子）。
+
+    - `unmapped`（默认）：待建店（`store_id IS NULL` + 已售 + 未办）；
+    - `gap`：顾问空缺池（归属门店没有运营商顾问，含待建店）。
 
     这层只回答「这串码能不能代办」，**不判断日期**：不设 7 天窗/remain 门槛（2026-11-10 拍板）。
     """
     ensure(conn)
-    where, params = _unmapped_where()
+    where, params = _advisor_gap_where() if source == "gap" else _unmapped_where()
     row = conn.execute(
         _LATEST_R_CTE
         + f"""
@@ -3089,6 +3225,34 @@ def pool_open_row(conn: sqlite3.Connection, imei: str) -> Optional[Dict[str, Any
     return dict(row) if row else None
 
 
+def gap_open_row(
+    conn: sqlite3.Connection, imei: str, user: Any
+) -> Optional[Dict[str, Any]]:
+    """这台能不能由本账号**替无顾问门店代报**：在顾问空缺池 + 归属地市在本账号的有顾问城里。
+
+    返回行 = 放行（带 `store_id`：说明「不是本店的机器」，不是「查不到」）；
+    None = 不放行（不在池子 / 已结案 / 外城 / 本账号一家有顾问的店都没有）。
+    权限判据只在这里写一遍，路由只调一次 —— 两处各自拼 SQL 迟早会走偏。
+    """
+    cities = advisor_cities(conn, user)
+    if cities is not None and not cities:
+        return None
+    where, params = _advisor_gap_where()
+    city_sql, city_params = _city_filter_sql("t", cities)
+    row = conn.execute(
+        _LATEST_R_CTE
+        + f"""
+        SELECT t.imei, t.model, t.store_id, t.sold_store, t.dispatch_store,
+               t.sold_day, t.city
+        FROM imei_todo t
+        LEFT JOIN latest_r r ON r.imei = t.imei
+        WHERE {where}{city_sql} AND t.imei=?
+        """,
+        [*params, *city_params, str(imei).strip()],
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def claim_pool_row(
     conn: sqlite3.Connection,
     *,
@@ -3096,8 +3260,13 @@ def claim_pool_row(
     claim_store_id: int,
     action: str = "",
     user_id: Optional[int] = None,
+    source: str = "unmapped",
 ) -> Dict[str, Any]:
-    """代办待建店机器时先抢锁：`imei_pool_lock` 一台只能被一家店办（V0.3.70 一期）。
+    """代办池子里的机器时先抢锁：`imei_pool_lock` 一台只能被一家店办（V0.3.70 一期）。
+
+    `source`：`unmapped`（待建店，默认）/ `gap`（顾问空缺池 —— 顾问店替同城无顾问店代报）。
+    两个池子共用同一张锁表、同一套事务，所以「一台只会有一个人办」对两种代报都成立；
+    审计上靠 `imei_todo.store_id` 区分（NULL = 待建店，有值 = 替那家店代报）。
 
     为什么要锁而不是写回 `imei_todo.store_id`：下一份全量清单的 `DO UPDATE` 会把 store_id
     覆盖回 POS 解析结果（待建店又变 NULL），写了也会被冲掉；而锁表是只增的审计事实。
@@ -3106,7 +3275,7 @@ def claim_pool_row(
       任一步失败由外层 `get_db()` 回滚（锁与自报同生同死，不会只留一半）；
     - 已被别的店锁住 → `ValueError`（带店简称与锁时间，**不回显对方报告内容**）；
     - 自己已锁过 → 幂等返回原锁（同一家店重复提交不报冲突）；
-    - 不在待建店池子里 → `ValueError`（已建档 / 已办 / 清单里没有）。
+    - 不在池子里 → `ValueError`（已建档 / 已办 / 清单里没有）。
     """
     ensure(conn)
     imei = str(imei).strip()
@@ -3131,14 +3300,15 @@ def claim_pool_row(
                 "locked_at": cur["locked_at"],
                 "own": True,
                 # 已经自报过的话这行可能已不在池子里（None 是正常的，调用方别当错）
-                "row": pool_open_row(conn, imei),
+                "row": pool_open_row(conn, imei, source=source),
             }
         who = (cur["claim_short"] or cur["claim_name"] or "其他门店")
         when = str(cur["locked_at"] or "")[5:16]
         raise ValueError(f"这台已被 {who} 在 {when} 办理，不用重复报")
-    row = pool_open_row(conn, imei)
+    row = pool_open_row(conn, imei, source=source)
     if row is None:
-        raise ValueError("这台不在待建店池子里（可能已办理、已退货或不在最新清单）")
+        pool_name = "顾问空缺池" if source == "gap" else "待建店池子"
+        raise ValueError(f"这台不在{pool_name}里（可能已办理、已退货或不在最新清单）")
     try:
         conn.execute(
             """
