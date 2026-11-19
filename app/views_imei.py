@@ -530,7 +530,7 @@ def register_imei(app) -> None:
                 store_ids=scope["ids"] if scope["active"] else None,
                 open_only=open_only,
             )
-            pool = db_imei.pool_rows(conn)
+            pool = db_imei.pool_rows(conn, cities=db_imei.user_cities(conn, g.user))
             pool_by_imei = {str(r["imei"]): r for r in pool}
         return render_template(
             "imei_transfer.html",
@@ -557,7 +557,11 @@ def register_imei(app) -> None:
         with db.get_db() as conn:
             if not db_imei.user_in_imei_scope(conn, g.user):
                 return jsonify({"ok": False, "error": "forbidden", "rows": []}), 403
-            rows = db_imei.search_pool(conn, q) if q else []
+            rows = (
+                db_imei.search_pool(conn, q, cities=db_imei.user_cities(conn, g.user))
+                if q
+                else []
+            )
         return jsonify(
             {
                 "ok": True,
@@ -974,7 +978,10 @@ def register_imei(app) -> None:
         if result["bad_imei"]:
             msg += f"；{result['bad_imei']} 行没有串码，已跳过"
         if result["skipped_city"]:
-            msg += f"；{result['skipped_city']} 行不是南通门店，已跳过"
+            msg += (
+                f"；{result['skipped_city']} 行不在开通城市"
+                f"（{'/'.join(db_imei.scope_cities())}），已跳过"
+            )
         flash(msg, "ok")
         if result["unmatched"]:
             names = "、".join(f"{name}（{n}）" for name, n in result["unmatched"][:5])
@@ -988,9 +995,10 @@ def register_imei(app) -> None:
     @app.route("/imei/pool")
     @login_required
     def imei_pool():
-        """南通池子（第二阶段的入口）：池子里还有哪些顺差机器没卖。
+        """池子（第二阶段的入口）：本城池子里还有哪些顺差机器没卖。
 
         现在只回答「有什么」，不做调拨、不做推荐——调拨走线下审批。
+        V0.4.16：按账号可见城市隔离（泰州账号只看到泰州，管理员看全部）。
         """
         group_key = (request.args.get("by") or "store").strip()
         one = (request.args.get("store") or "").strip()
@@ -998,13 +1006,16 @@ def register_imei(app) -> None:
         with db.get_db() as conn:
             if not db_imei.user_in_imei_scope(conn, g.user):
                 return Response("forbidden", status=403)
+            cities = db_imei.user_cities(conn, g.user)
             if tab == "unmapped":
                 # 待建店待办：不分店也能看全池（不按 scope 过滤），"按店"分组用 dispatch_store
-                rows = db_imei.pool_rows(conn, own_store=one, source="unmapped")
-                stores = db_imei.pool_summary(conn, source="unmapped")
+                rows = db_imei.pool_rows(
+                    conn, own_store=one, source="unmapped", cities=cities
+                )
+                stores = db_imei.pool_summary(conn, source="unmapped", cities=cities)
             else:
-                rows = db_imei.pool_rows(conn, own_store=one) if one else []
-                stores = db_imei.pool_summary(conn)
+                rows = db_imei.pool_rows(conn, own_store=one, cities=cities) if one else []
+                stores = db_imei.pool_summary(conn, cities=cities)
             cards = db_imei.summary(conn, [s["id"] for s in accessible_stores(conn)])
             target_stores = accessible_stores(conn)
         groups: List[Dict[str, Any]] = []

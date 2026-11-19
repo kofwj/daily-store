@@ -342,13 +342,22 @@ def test_stock_import_is_unsold_and_dispatched_by_own_store(client):
     assert "860000000000101" in detail
 
 
-def test_taizhou_rows_are_skipped(client):
-    """泰州不参与：台账和库存两种导入都跳掉，不算入库。"""
+def _cities_by_imei():
+    """库里每台机器判出来的城市（隔离断言都看它）。"""
+    with db.get_db() as conn:
+        return {
+            str(r["imei"]): str(r["city"])
+            for r in conn.execute("SELECT imei, city FROM imei_todo")
+        }
+
+
+def test_taizhou_rows_are_imported_with_city(client):
+    """泰州开放（V0.4.16）：台账和库存两种导入都收泰州行，并把城市判出来落库。"""
     _login(client)
     tz = "TZ泰州某某vivo体验店"
     resp = _upload(client, _row("860000000000111", ALPHA), _row("860000000000112", tz))
     html = resp.get_data(as_text=True)
-    assert "入库 1 台" in html and "1 行不是南通门店" in html
+    assert "入库 2 台" in html and "不在开通城市" not in html
     body = _stock_csv(f"860000000000113,泰州市,{tz},Y600 Pro,移动顺差,2026-11-02,,1")
     resp = client.post(
         "/imei/import",
@@ -356,9 +365,43 @@ def test_taizhou_rows_are_skipped(client):
         content_type="multipart/form-data",
         follow_redirects=True,
     )
-    assert "入库 0 台" in resp.get_data(as_text=True)
-    with db.get_db() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM imei_todo").fetchone()[0] == 1
+    assert "入库 1 台" in resp.get_data(as_text=True)
+    cities = _cities_by_imei()
+    # 111：门店档案（示例市）；112：店名特征词；113：CSV「市」列
+    assert cities["860000000000111"] == "示例市"
+    assert cities["860000000000112"] == "泰州市"
+    assert cities["860000000000113"] == "泰州市"
+
+
+def test_out_of_scope_city_rows_are_skipped(client):
+    """白名单外的城市照旧丢掉（例：苏州），同文件里的本城行不受影响。"""
+    _login(client)
+    body = _stock_csv(
+        f"860000000000114,示例市,{ALPHA},Y600 Pro,移动顺差,2026-11-02,,1",
+        "860000000000115,苏州市,SZ苏州市某vivo体验店,Y600 Pro,移动顺差,2026-11-02,,1",
+    )
+    resp = client.post(
+        "/imei/import",
+        data={"csv_file": (body, "stock.csv")},
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+    html = resp.get_data(as_text=True)
+    assert "入库 1 台" in html and "1 行不在开通城市" in html
+    assert set(_cities_by_imei()) == {"860000000000114"}
+
+
+def test_scope_cities_env_switch(monkeypatch):
+    """城市白名单：默认通泰；新变量优先；旧的排除变量按反推兼容。"""
+    monkeypatch.delenv("STORE_DAILY_IMEI_IN_CITIES", raising=False)
+    monkeypatch.delenv("STORE_DAILY_IMEI_OUT_CITIES", raising=False)
+    assert db_imei.scope_cities() == ("南通市", "泰州市")
+    monkeypatch.setenv("STORE_DAILY_IMEI_OUT_CITIES", "泰州市")
+    assert db_imei.scope_cities() == ("南通市",)
+    monkeypatch.setenv("STORE_DAILY_IMEI_IN_CITIES", "南通市,泰州市,苏州市")
+    assert db_imei.scope_cities() == ("南通市", "泰州市", "苏州市")
+    assert db_imei.city_in_scope("泰州") and db_imei.city_in_scope("")
+    assert not db_imei.city_in_scope("无锡市")
 
 
 def test_unmapped_store_machine_can_be_claimed(client):
@@ -1256,33 +1299,16 @@ def test_stock_import_does_not_overwrite_active_sold_machine(client):
     assert unsold["status"] == "未售" and unsold["seen"] == 1
 
 
-def test_taizhou_accounts_hide_nav_and_forbid_access(client):
-    """泰州账号（店员 / 店长 / 地市负责人）顶栏隐藏「串码待办」，直接访问 /imei* 全返 403。"""
-    from PIL import Image
+TZ_STORE = "TZ泰州市海陵区测试店"
 
-    _login(client)
-    _upload(client, _row("860000000000560", ALPHA))
 
-    # 先传一张甲店截图，验证泰州账号连截图路由也是 404
-    _login(client, "alpha")
-    buf = BytesIO()
-    Image.new("RGB", (8, 8), (20, 120, 200)).save(buf, format="PNG")
-    buf.seek(0)
-    client.post(
-        "/imei/report",
-        data={
-            "imei": "860000000000560",
-            "action": "已办",
-            "biz_type": "送2G流量",
-            "photo": (buf, "p.png"),
-        },
-        content_type="multipart/form-data",
-    )
+def _seed_tz_users():
+    """建一家泰州店 + 泰州店员 / 泰州地市负责人，返回店 id。"""
     with db.get_db() as conn:
-        photo_name = conn.execute("SELECT photo FROM imei_reports").fetchone()["photo"]
         cur = conn.execute(
             "INSERT INTO stores(name, code, city, sort_order, active, created_at) "
-            "VALUES('TZ泰州市海陵区测试店', 'store-tz', '泰州市', 99, 1, '2026-01-01')"
+            "VALUES(?, 'store-tz', '泰州市', 99, 1, '2026-01-01')",
+            (TZ_STORE,),
         )
         tz_sid = cur.lastrowid
         db.create_user(
@@ -1303,29 +1329,101 @@ def test_taizhou_accounts_hide_nav_and_forbid_access(client):
             store_ids=[],
             scope="泰州市",
         )
-        conn.execute("UPDATE users SET must_change_pin=0 WHERE username IN ('tz_filler', 'tz_city')")
+        conn.execute("UPDATE users SET must_change_pin=0 WHERE role='filler' OR role='city'")
+    return tz_sid
 
-    # 南通/示例市账号正常看到导航并能进
-    alpha_nav = client.get("/today").get_data(as_text=True)
-    assert "串码待办" in alpha_nav
-    assert client.get("/imei").status_code == 200
 
-    # 泰州店员：顶栏无「串码待办」，四个串码路由全 403，截图 404
+def test_taizhou_accounts_see_own_city_only(client):
+    """泰州开放（V0.4.16）：泰州账号有导航、路由 200 —— 但只看到泰州自己的机器。"""
+    from PIL import Image
+
+    _login(client)
+    _seed_tz_users()
+    _upload(client, _row("860000000000560", ALPHA), _row("860000000000561", TZ_STORE))
+
+    # 先传一张甲店（示例市）截图，验证泰州账号连截图路由都打不开
+    _login(client, "alpha")
+    # 示例市账号照旧：有导航、能进、看得到本店机器（泰州那台不在它的待办里）
+    assert "串码待办" in client.get("/today").get_data(as_text=True)
+    alpha_page = client.get("/imei").get_data(as_text=True)
+    assert "860000000000560" in alpha_page and "860000000000561" not in alpha_page
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), (20, 120, 200)).save(buf, format="PNG")
+    buf.seek(0)
+    client.post(
+        "/imei/report",
+        data={
+            "imei": "860000000000560",
+            "action": "已办",
+            "biz_type": "送2G流量",
+            "photo": (buf, "p.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    with db.get_db() as conn:
+        photo_name = conn.execute("SELECT photo FROM imei_reports").fetchone()["photo"]
+
+    # 报完「已办」这行就从待办页下来了：泰州账号看不到它（本来也不是它的店）
+
+    # 泰州店员：导航在、串码路由都 200，但只看得到泰州那台
     _login(client, "tz_filler")
-    tz_filler_nav = client.get("/today").get_data(as_text=True)
-    assert "串码待办" not in tz_filler_nav
-    assert client.get("/imei").status_code == 403
-    assert client.get("/imei/pool").status_code == 403
-    assert client.post("/imei/report", data={"imei": "860000000000560", "action": "待核"}).status_code == 403
+    assert "串码待办" in client.get("/today").get_data(as_text=True)
+    tz_page = client.get("/imei")
+    assert tz_page.status_code == 200
+    assert "860000000000561" in tz_page.get_data(as_text=True)
+    assert "860000000000560" not in tz_page.get_data(as_text=True)
+    assert client.get("/imei/pool").status_code == 200
+    assert client.get("/imei/transfer").status_code == 200
+    # 别家店的机器不能报（写路径按门店判，不按城市判）
+    other = {"imei": "860000000000560", "action": "待核"}
+    assert client.post("/imei/report", data=other).status_code == 403
     assert client.post("/imei/mark", data={"imei": "860000000000560", "mark": "异网"}).status_code == 403
     assert client.get(f"/uploads/imei/{photo_name}").status_code == 404
+    # 结转清单还是管理员专属
+    assert client.get("/imei/carryover").status_code == 302
 
-    # 泰州地市负责人同样隐藏导航、访问 403
+    # 泰州地市负责人：同样进得去，看得见泰州
     _login(client, "tz_city")
-    tz_city_nav = client.get("/compare").get_data(as_text=True)
-    assert "串码待办" not in tz_city_nav
-    assert client.get("/imei").status_code == 403
-    assert client.get("/imei/pool").status_code == 403
+    assert "串码待办" in client.get("/compare").get_data(as_text=True)
+    assert client.get("/imei").status_code == 200
+    assert client.get("/imei/pool").status_code == 200
+
+
+def test_pool_and_lookup_are_city_isolated(client):
+    """共享池 / 串码查询按城隔离：泰州账号查不到南通机器，反之亦然；管理员两边都看。"""
+    _login(client)
+    _seed_tz_users()
+    body = _stock_csv(
+        f"860000000000601,示例市,{ALPHA},Y600 Pro,移动顺差,2026-11-02,,1",
+        f"860000000000602,泰州市,{TZ_STORE},Y600 Pro,移动顺差,2026-11-02,,1",
+    )
+    client.post(
+        "/imei/import",
+        data={"csv_file": (body, "stock.csv")},
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+
+    # 管理员：两边都在池子里，尾号查谁都能查到
+    assert "860000000000601" in client.get(f"/imei/pool?store={ALPHA}").get_data(as_text=True)
+    assert "860000000000602" in client.get(f"/imei/pool?store={TZ_STORE}").get_data(as_text=True)
+    assert client.get("/imei/lookup?q=000601").get_json()["rows"]
+    assert client.get("/imei/lookup?q=000602").get_json()["rows"]
+
+    # 示例市店员：池子里看不到泰州那台，尾号查不到，泰州店也不出现在汇总里
+    _login(client, "alpha")
+    tz_detail = client.get(f"/imei/pool?store={TZ_STORE}").get_data(as_text=True)
+    assert "860000000000602" not in tz_detail
+    assert TZ_STORE not in client.get("/imei/pool").get_data(as_text=True)
+    assert client.get("/imei/lookup?q=000602").get_json()["rows"] == []
+    assert client.get("/imei/lookup?q=000601").get_json()["rows"]
+
+    # 泰州店员：反过来一样
+    _login(client, "tz_filler")
+    nt_detail = client.get(f"/imei/pool?store={ALPHA}").get_data(as_text=True)
+    assert "860000000000601" not in nt_detail
+    assert client.get("/imei/lookup?q=000601").get_json()["rows"] == []
+    assert client.get("/imei/lookup?q=000602").get_json()["rows"]
 
 
 def test_photo_exif_orientation_transposed(client):

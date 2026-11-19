@@ -40,6 +40,9 @@ def tmp_db(tmp_path, monkeypatch):
     monkeypatch.setattr(db_core, "DB_PATH", Path(path))
     monkeypatch.setattr(db_core, "DATA_DIR", Path(tmp_path))
     monkeypatch.setattr(db, "is_locked", lambda *a, **k: False)
+    # 串码待办的城市白名单（V0.4.16 起是白名单，不是排除名单）：测试门店都建在「示例市」，
+    # 不覆盖的话所有行都会被当外城丢掉。生产默认是「南通市,泰州市」（app/db_imei.py）。
+    monkeypatch.setenv("STORE_DAILY_IMEI_IN_CITIES", "示例市,南通市,泰州市")
     db.init_db()
     # 种子账号仍是默认口令；正式环境会强制改密，测试里先放开以免打挂现有用例
     with db.get_db() as conn:

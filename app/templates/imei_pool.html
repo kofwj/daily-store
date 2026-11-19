@@ -9,7 +9,7 @@
       {% if tab == 'unmapped' %}
       待建店待办（销售门店还没建账号）· 共 {{ total }} 台 / {{ stores|length }} 家店
       {% else %}
-      南通共享池里还没卖掉的顺差机器 · 共 {{ total }} 台 / {{ stores|length }} 家店
+      共享池里还没卖掉的顺差机器（按城市隔离，只看本城） · 共 {{ total }} 台 / {{ stores|length }} 家店
       {% endif %}
       {% if cards.asof %} · 清单截至 {{ cards.asof }}{% endif %}
     </p>

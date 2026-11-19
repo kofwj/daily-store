@@ -9,7 +9,9 @@
   但 2026-11-09 起不再接受新报（用户拍板）。
 
 派活口径（2026-11-08 用户拍板）：
-- 只做南通：泰州不参与，导入时就丢掉（`SCOPE_CITY`）。
+- 只做南通市 / 泰州市（城市白名单 `scope_cities()`，V0.4.16 起泰州开放）：白名单外的
+  城市导入时丢掉；判不出城市的行照常入库（`city=''`，只有管理员看得到）。
+- 两个城市各自是共享池，池子和串码查询**按城市隔离**（账号可见门店的城市 = 它能看的城市）。
 - 南通是共享池，串码会跨店调拨，所以不能按「库存登记门店」派活：
   * 已售（有 POS 销售记录）→ 派给 **POS 销售门店**
   * 未售（还在库存里）  → 派给 **库存登记门店**（谁持有谁负责）
@@ -314,15 +316,101 @@ _USER_ALIAS = {
     "未知": "未知",
 }
 
-# 第一阶段只做南通：泰州不参与，导入时就丢掉。
-# 写成「排除泰州」而不是「只要南通市」，这样示例店（示例市）和以后新开的城市不会被误杀；
-# 要加排除城市就设环境变量 STORE_DAILY_IMEI_OUT_CITIES=泰州市,某某市。
-SCOPE_CITY = "南通市"
-OUT_CITIES = tuple(
-    x.strip()
-    for x in (os.environ.get("STORE_DAILY_IMEI_OUT_CITIES") or "泰州市").split(",")
-    if x.strip()
-)
+# 城市白名单（V0.4.16 开放泰州）：**只导白名单里的城市**，别的城市导入时丢掉。
+# 第一阶段只做南通时写的是「排除泰州」，现在改成白名单：泰州进来后再靠排除名单会越写越长，
+# 一个漏写就让外地店混进池子。
+# 覆盖：STORE_DAILY_IMEI_IN_CITIES=南通市,泰州市（新名）；
+# 旧变量 STORE_DAILY_IMEI_OUT_CITIES 仍认（按排除反推），老部署脚本不改也不会崩。
+#
+# 注意：**每次调用现读环境变量，不在 import 时定死**。import 时读的话测试没法改白名单
+# （conftest 的 monkeypatch 在 import 之后才设），容器里想临时加城也只能重启进程。
+_DEFAULT_CITIES: Tuple[str, ...] = ("南通市", "泰州市")
+SCOPE_CITIES: Tuple[str, ...] = _DEFAULT_CITIES  # 兼容旧引用（默认值，别拿它判范围）
+# 兼容旧引用：SCOPE_CITY 是台账 CSV 的默认城市（南通）；OUT_CITIES 是默认值里的补集。
+SCOPE_CITY = _DEFAULT_CITIES[0]
+OUT_CITIES: Tuple[str, ...] = ()
+
+
+def _split_cities(text: str) -> Tuple[str, ...]:
+    return tuple(x.strip() for x in (text or "").split(",") if x.strip())
+
+
+def scope_cities() -> Tuple[str, ...]:
+    """当前生效的城市白名单（现读环境变量）：新变量优先，旧的排除变量反推，否则默认通泰。"""
+    in_env = _split_cities(os.environ.get("STORE_DAILY_IMEI_IN_CITIES") or "")
+    if in_env:
+        return in_env
+    out_env = {city_key(c) for c in _split_cities(os.environ.get("STORE_DAILY_IMEI_OUT_CITIES") or "")}
+    if out_env:
+        return tuple(c for c in _DEFAULT_CITIES if city_key(c) not in out_env)
+    return _DEFAULT_CITIES
+
+# 已知城市的规范写法：判出来的「泰州」补成「泰州市」，跟 stores.city 对齐后再比。
+_CITY_LABELS = {"南通": "南通市", "泰州": "泰州市"}
+
+# 店名特征词 → 城市。档案里查不到店（待建店 / POS 店名写法不同）时靠这个兜底；
+# 认不出城市就留空（不猜），留空的行只有管理员看得到。
+_CITY_NAME_HINTS: Dict[str, Tuple[str, ...]] = {
+    "南通市": ("南通", "崇川", "港闸", "通州", "海门", "启东", "如皋", "如东", "海安"),
+    "泰州市": ("泰州", "泰兴", "兴化", "靖江", "姜堰", "海陵", "高港", "黄桥", "戴南", "口岸"),
+}
+
+
+def city_key(value: str) -> str:
+    """城市比较键：去掉空白和结尾的「市」，「南通」和「南通市」算同一个。"""
+    text = re.sub(r"\s+", "", str(value or ""))
+    return text[:-1] if text.endswith("市") else text
+
+
+def scope_city_keys() -> frozenset:
+    """白名单的比较键集合（每次现算，跟着 `scope_cities()` 走）。"""
+    return frozenset(city_key(c) for c in scope_cities())
+
+
+def city_label(value: str) -> str:
+    """城市规范写法：已知城市补「市」，不认识的原样返回（不猜）。"""
+    text = re.sub(r"\s+", "", str(value or ""))
+    if not text:
+        return ""
+    return _CITY_LABELS.get(city_key(text), text)
+
+
+def city_of_name(name: str) -> str:
+    """店名 → 城市（判不出返回 ''）。只看特征词。"""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    for city, hints in _CITY_NAME_HINTS.items():
+        if any(hint in text for hint in hints):
+            return city
+    return ""
+
+
+def city_in_scope(city: str) -> bool:
+    """判出来的城市在白名单里吗？空串（判不出）算「在」，不拦行。"""
+    key = city_key(city)
+    return not key or key in scope_city_keys()
+
+
+def resolve_city(
+    store_id: Optional[int],
+    store_cities: Dict[int, str],
+    city_hint: str = "",
+    name: str = "",
+) -> str:
+    """一行机器的城市：门店档案 → CSV 的「市」列 → 店名特征 → ''（判不出）。
+
+    顺序不能反：门店档案是唯一权威（改名店 / 迁址店照档案走）；CSV 的「市」列是
+    POS 导出带的，能用但不是本地账；最后才拿店名特征词猜。
+    """
+    if store_id:
+        hit = (store_cities.get(int(store_id)) or "").strip()
+        if hit:
+            return city_label(hit)
+    hint = (city_hint or "").strip()
+    if hint:
+        return city_label(hint)
+    return city_of_name(name)
 
 # 串码状态
 STATUS_SOLD = "已售"
@@ -388,10 +476,6 @@ def norm_mobile_state(value: str) -> str:
 # 填法：{"TZ南通某某vivo体验店": "TZ南通现有店vivo体验店"}
 ALIASES: Dict[str, str] = {}
 
-# 对不上档案时用来判「是不是泰州」的店名特征（南通店名里不会出现这些）。
-_OUT_OF_SCOPE_HINT = (
-    "泰州", "泰兴", "兴化", "靖江", "姜堰", "海陵", "高港", "黄桥", "戴南", "口岸",
-)
 
 _SCHEMA_STMTS = (
     """
@@ -402,6 +486,7 @@ _SCHEMA_STMTS = (
         sold_store TEXT NOT NULL DEFAULT '',
         own_store TEXT NOT NULL DEFAULT '',
         dispatch_store TEXT NOT NULL DEFAULT '',
+        city TEXT NOT NULL DEFAULT '',
         model TEXT NOT NULL DEFAULT '',
         sp TEXT NOT NULL DEFAULT '',
         sold_day TEXT NOT NULL DEFAULT '',
@@ -595,6 +680,9 @@ _ADDED_COLUMNS = {
     "sold_store": "TEXT NOT NULL DEFAULT ''",
     "own_store": "TEXT NOT NULL DEFAULT ''",
     "dispatch_store": "TEXT NOT NULL DEFAULT ''",
+    # V0.4.16：这一行属于哪个城市（泰州开放后池子 / 查询按城市隔离用）。
+    # 写入顺序 store_id→stores.city → CSV「市」列 → 店名特征词；判不出留空 = 只有管理员可见。
+    "city": "TEXT NOT NULL DEFAULT ''",
     "pos_biz_type": "TEXT NOT NULL DEFAULT ''",
     "data_flag": "TEXT NOT NULL DEFAULT ''",
     "user_type": "TEXT NOT NULL DEFAULT '本地移动'",
@@ -691,7 +779,32 @@ def _sold_day_text(value: Any) -> str:
 
 
 
-def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str, Any]]:
+def _city_filter_sql(
+    alias: str = "t", cities: Optional[Sequence[str]] = None
+) -> Tuple[str, List[Any]]:
+    """按城市过滤的 SQL 片段（唯一来源）。None = 不过滤（管理员），空列表 = 一条都不给。
+
+    行上的城市是导入时算好落在 `imei_todo.city` 的，所以这里是纯等值过滤，
+    不去猜店名 —— 猜的逻辑只在导入写 city 那一处（resolve_city）。
+    """
+    if cities is None:
+        return "", []
+    labels: List[str] = []
+    for city in cities:
+        label = city_label(city)
+        if label and label not in labels:
+            labels.append(label)
+    if not labels:
+        return " AND 1=0", []
+    return f" AND {alias}.city IN ({','.join('?' * len(labels))})", list(labels)
+
+
+def find_stock_imei(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    cities: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
     """保存时按串码认池子里那台（全 15 位或尾号 4 位起都认）。
 
     只认 `未售 + seen=1 + 无有效声明` 的机器——也就是真正还在池子里的。
@@ -700,22 +813,25 @@ def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str, 
 
     4 位尾号在生产池子（938 台）里实测撞车 65/868 个，所以保存路径只在
     **唯一命中**时才认——宁可不填，也不能填错一台。
+
+    `cities`：V0.4.16 起池子按城隔离，只在自己城市的池子里认（None = 管理员不过滤）。
     """
     ensure(conn)
     q = re.sub(r"\s+", "", str(query or ""))
     if not q.isdigit() or len(q) < 4:
         return None
+    city_sql, city_params = _city_filter_sql("t", cities)
     rows = conn.execute(
         f"""
         SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.asof
         FROM imei_todo t
         WHERE t.seen=1 AND t.status=?
           AND {no_live_decl_sql()}
-          AND t.imei LIKE ?
+          AND t.imei LIKE ?{city_sql}
         ORDER BY t.imei
         LIMIT 2
         """,
-        (STATUS_STOCK, f"%{q}"),
+        (STATUS_STOCK, f"%{q}", *city_params),
     ).fetchall()
     if len(rows) != 1:
         return None
@@ -727,6 +843,7 @@ def search_pool(
     query: str,
     *,
     limit: int = 20,
+    cities: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """触客页串码查询框：按串码尾号 / 机型关键字搜池子里的在库顺差机。
 
@@ -737,9 +854,9 @@ def search_pool(
     4 位尾号有 65/868 个尾号对应 2–3 台，列表摊开让人自己选就行；
     保存路径（``find_stock_imei``）仍然只在唯一命中时才认。
 
-    不按门店过滤：南通是共享池，A 店可以卖 B 店库存的机器，页面上标出
-    「库存登记店」让门店自己判断要不要跑一趟。要给下拉用请查完再按
-    ``own_store`` 过滤，别在这里写死。
+    不按门店过滤：池子在**同一城市内**共享，A 店可以卖 B 店库存的机器，页面上标出
+    「库存登记店」让门店自己判断要不要跑一趟；跨城不在这里给 —— `cities` 按账号可见
+    城市隔离（None = 管理员看全部），泰州账号查不到南通的机器，反之亦然。
     """
     ensure(conn)
     q = re.sub(r"\s+", "", str(query or ""))
@@ -756,6 +873,8 @@ def search_pool(
         # 非数字当成机型关键字（门店常按「S60」找机器）
         where = "t.model LIKE ?"
         params.append(f"%{q}%")
+    city_sql, city_params = _city_filter_sql("t", cities)
+    params.extend(city_params)
     params.append(int(limit))
     rows = conn.execute(
         f"""
@@ -763,7 +882,7 @@ def search_pool(
         FROM imei_todo t
         WHERE t.seen=1 AND t.status=?
           AND {no_live_decl_sql()}
-          AND {where}
+          AND {where}{city_sql}
         ORDER BY t.own_store, t.imei
         LIMIT ?
         """,
@@ -989,6 +1108,7 @@ def ensure(conn: sqlite3.Connection) -> None:
     if len(existing) < len(_SCHEMA_OBJECTS):
         for stmt in _SCHEMA_STMTS:
             conn.execute(stmt)
+    needs_city_backfill = False
     for table, added in (
         ("imei_todo", _ADDED_COLUMNS),
         ("imei_reports", _REPORTS_ADDED_COLUMNS),
@@ -997,33 +1117,71 @@ def ensure(conn: sqlite3.Connection) -> None:
         for name, decl in added.items():
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                if table == "imei_todo" and name == "city":
+                    needs_city_backfill = True
+    if needs_city_backfill:
+        _backfill_city(conn)
     # 声明表跟 imei 表同生：池子/待办谓词都引用它，查询前必须存在
     _ensure_decl(conn)
 
 
-def user_in_imei_scope(conn: sqlite3.Connection, user: Any) -> bool:
-    """判断账号是否在顺差串码待办范围内（泰州等排除城市直接隐藏导航并禁止访问）。"""
+def _backfill_city(conn: sqlite3.Connection) -> None:
+    """老库补 city 列时回填一次（V0.4.16）：store_id → stores.city，剩下靠店名特征词。
+
+    只在「这一跑刚加出 city 列」时执行，之后的行城市由导入写。不回填的话，
+    泰州开放当天存量 1200 多行的 city 全是空串，池子按城市过滤就空了。
+    """
+    conn.execute(
+        """
+        UPDATE imei_todo
+           SET city = COALESCE(
+                 NULLIF((SELECT s.city FROM stores s WHERE s.id = imei_todo.store_id), ''),
+                 city)
+         WHERE store_id IS NOT NULL AND COALESCE(city, '') = ''
+        """
+    )
+    for row in conn.execute(
+        "SELECT imei, dispatch_store, own_store FROM imei_todo WHERE COALESCE(city,'')=''"
+    ).fetchall():
+        city = city_of_name(row["dispatch_store"] or row["own_store"])
+        if city:
+            conn.execute("UPDATE imei_todo SET city=? WHERE imei=?", (city, row["imei"]))
+
+
+def user_cities(conn: sqlite3.Connection, user: Any) -> Optional[List[str]]:
+    """账号能看的城市；**None = 不过滤**（管理员）。
+
+    口径：账号能看的门店属于哪些城市，就是它能看哪些机器 —— 共享池按城隔离就靠这个，
+    不用再给池子单开一张权限表。返回空列表 = 一家店都没绑，池子和查询对它关着
+    （宁可看不见，也别把别城的机器摊给一个查不清归属的账号）。
+    """
     if user is None:
-        return False
-    role = user["role"]
-    if role == "admin":
-        return True
-    scope = (user["scope"] or "").strip() if "scope" in user.keys() else ""
-    if role == "city" and scope in OUT_CITIES:
-        return False
+        return []
+    if user["role"] == "admin":
+        return None
     from .db_stores import list_user_stores
 
-    stores = list_user_stores(conn, user)
-    if stores:
-        return any(((s["city"] or "").strip() not in OUT_CITIES) for s in stores)
-    if role == "readonly" and scope:
-        cities = [
-            (r["city"] or "").strip()
-            for r in conn.execute("SELECT DISTINCT city FROM stores WHERE area_manager=?", (scope,))
-        ]
-        if cities:
-            return any(c not in OUT_CITIES for c in cities)
-    return True
+    cities: List[str] = []
+    for store in list_user_stores(conn, user):
+        label = city_label(store["city"] or "")
+        if label and label not in cities:
+            cities.append(label)
+    return cities
+
+
+def user_in_imei_scope(conn: sqlite3.Connection, user: Any) -> bool:
+    """账号能不能进顺差串码待办（导航显示 + 四个路由的准入）。
+
+    V0.4.16 起按白名单判：账号的城市只要有一个在白名单里就放行 —— 泰州账号因此
+    从「403」变成「只看到泰州自己的机器」；没绑店的账号保持老行为（放行），
+    免得一升级就把人踢下线。
+    """
+    if user is None:
+        return False
+    cities = user_cities(conn, user)
+    if not cities:
+        return True
+    return any(city_in_scope(c) for c in cities)
 
 
 def _ensure(conn: sqlite3.Connection) -> None:
@@ -1071,14 +1229,6 @@ def store_index(conn: sqlite3.Connection) -> Dict[str, int]:
 
 def _store_cities(conn: sqlite3.Connection) -> Dict[int, str]:
     return {int(r["id"]): (r["city"] or "") for r in conn.execute("SELECT id, city FROM stores")}
-
-
-def _looks_out_of_scope(name: str, city: str = "") -> bool:
-    """泰州（非南通）判定：先看门店档案的 city，档案里没有才看店名特征。"""
-    if city:
-        return city in OUT_CITIES
-    return any(hint in (name or "") for hint in _OUT_OF_SCOPE_HINT)
-
 
 
 def _ledger_state_sql(alias: str = "t") -> str:
@@ -1173,7 +1323,8 @@ def import_rows(
 
     台账模式：`store` = POS 销售门店 → 状态已售，派给销售店。
     库存模式：有「串码标签」列，只收 移动顺差 → 状态未售，派给库存登记店。
-    泰州行直接跳过（不计入库数，单独回报）。
+    城市按白名单拦：判出来是白名单外的城市（`scope_cities()`）就跳过，单独回报；
+    判不出城市的行照常入库（`city=''`）。城市写在 `city` 列，池子和查询按它隔离。
 
     `rule_ver` 只影响**新建行**（`ON CONFLICT` 不碰它，老行永远保持原值）：
     1 = 2026-11-09 前存量（按库里 remain_days + 11-16 宽限看），2 = 按起算日实时算。
@@ -1228,12 +1379,13 @@ def import_rows(
         else:
             status, sold_store, own_store = STATUS_SOLD, raw_store, raw_own
 
-        # 派活门店：已售按销售店，未售按库存登记店（南通共享池，认持有不认登记）
+        # 派活门店：已售按销售店，未售按库存登记店（共享池，认持有不认登记）
         dispatch = sold_store or own_store
-        store_id, city = _resolve_store(conn, dispatch, index, cities)
-        if not city:
-            city = city_hint
-        if _looks_out_of_scope(dispatch, city):
+        store_id, _store_city = _resolve_store(conn, dispatch, index, cities)
+        city = resolve_city(store_id, cities, city_hint, dispatch)
+        # 只拦「判出来是外城」的行：判不出城市（''）照常入库——宁可留一行待核，
+        # 也别把泰州新建店 / 改名店静默丢掉（V0.4.16 之前就是这么丢的）。
+        if not city_in_scope(city):
             skipped_city += 1
             continue
         # 库存导出往往滞后于 POS 销售：已在在跟台账里的已售机器（status='已售' AND seen=1）绝不被未售库存覆盖回池子。
@@ -1276,13 +1428,14 @@ def import_rows(
         cur = conn.execute(
             f"""
             INSERT INTO imei_todo(
-                imei, status, store_id, sold_store, own_store, dispatch_store,
+                imei, status, store_id, city, sold_store, own_store, dispatch_store,
                 model, sp, sold_day, age_days, remain_days,
                 stage, state, ledger_state, strength, evidence, pos_biz_type, data_flag,
                 asof, rule_ver, seen, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             ON CONFLICT(imei) DO UPDATE SET
                 status=excluded.status, store_id=excluded.store_id,
+                city=CASE WHEN excluded.city<>'' THEN excluded.city ELSE imei_todo.city END,
                 sold_store=excluded.sold_store, own_store=excluded.own_store,
                 dispatch_store=excluded.dispatch_store,
                 model=excluded.model, sp=excluded.sp,
@@ -1298,6 +1451,7 @@ def import_rows(
                 imei,
                 status,
                 store_id,
+                city,
                 sold_store,
                 own_store,
                 dispatch,
@@ -2564,17 +2718,25 @@ _LATEST_R_CTE = """
 
 
 def pool_summary(
-    conn: sqlite3.Connection, *, source: str = "stock"
+    conn: sqlite3.Connection,
+    *,
+    source: str = "stock",
+    cities: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """池子分组汇总，两种来源各自一套口径（不复制查询、不改库存语义）：
 
     - `source='stock'`（默认）：在库未售的顺差机，按**库存登记门店**（own_store）分组；
     - `source='unmapped'`：待建店待办（已售但门店档案里没有），按 **dispatch_store**
       （POS 销售店名）分组——已售行的 `own_store` 全是空串，按它分组会塌成一行「未登记」。
+
+    `cities`：按账号可见城市过滤（None = 管理员看全部，V0.4.16 泰州开放后必传）。
     """
     ensure(conn)
     if source == "unmapped":
         where, pool_params = _unmapped_where()
+        city_sql, city_params = _city_filter_sql("t", cities)
+        where = where + city_sql
+        pool_params = [*pool_params, *city_params]
         rows = list(
             conn.execute(
                 _LATEST_R_CTE
@@ -2613,6 +2775,7 @@ def pool_summary(
             }
             for row in rows
         ]
+    city_sql, city_params = _city_filter_sql("t", cities)
     rows = list(
         conn.execute(
             f"""
@@ -2620,20 +2783,20 @@ def pool_summary(
                    COUNT(DISTINCT CASE WHEN t.model<>'' THEN t.model END) AS models
             FROM imei_todo t
             WHERE t.seen=1 AND t.status=?
-              AND {no_live_decl_sql()}
+              AND {no_live_decl_sql()}{city_sql}
             GROUP BY t.own_store ORDER BY n DESC
             """,
-            (STATUS_STOCK,),
+            (STATUS_STOCK, *city_params),
         )
     )
     models: Dict[str, List[Dict[str, Any]]] = {}
     for row in conn.execute(
         f"""
         SELECT own_store, model, COUNT(*) AS n FROM imei_todo t
-        WHERE t.seen=1 AND t.status=? AND {no_live_decl_sql()}
+        WHERE t.seen=1 AND t.status=? AND {no_live_decl_sql()}{city_sql}
         GROUP BY own_store, model ORDER BY own_store, n DESC
         """,
-        (STATUS_STOCK,),
+        (STATUS_STOCK, *city_params),
     ):
         bucket = models.setdefault(row["own_store"] or "", [])
         if len(bucket) < 3:
@@ -2654,20 +2817,27 @@ def pool_rows(
     own_store: str = "",
     *,
     source: str = "stock",
+    cities: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """南通池子里可以动手的机器（第二阶段「可用串码查询」的口子）。
+    """池子里可以动手的机器（第二阶段「可用串码查询」的口子）。
 
     这条查询**不按门店过滤**：池子是共享的，A 店可以卖 B 店库存的机器，
-    所以谁登录都能看到全池；真要调拨还是走线下审批，这里只回答「池子里有什么」。
+    所以谁登录都能看到本城全池；真要调拨还是走线下审批，这里只回答「池子里有什么」。
 
     `source`：
     - `stock`（默认）：在库未售，行为与改前逐行一致；
     - `unmapped`：待建店待办 = 已售但门店档案里没有的机器（`store_id IS NULL`），
       **不设任何日期门**，超期行照样在池子里、照样可提交，只多一个 `overdue` 提示。
+
+    `cities`：按账号可见城市过滤（None = 管理员看全部）。V0.4.16 起共享池按城隔离：
+    泰州账号只看到泰州的机器，南通只看到南通的；跨城调拨留给管理员。
     """
     ensure(conn)
     if source == "unmapped":
         where, pool_params = _unmapped_where()
+        city_sql, city_params = _city_filter_sql("t", cities)
+        where = where + city_sql
+        pool_params = [*pool_params, *city_params]
         sql = (
             _LATEST_R_CTE
             + f"""
@@ -2690,16 +2860,17 @@ def pool_rows(
             sql += " LIMIT ?"
             pool_params = [*pool_params, int(limit)]
         return enrich([dict(row) for row in conn.execute(sql, pool_params)])
+    city_sql, city_params = _city_filter_sql("t", cities)
     sql = f"""
         SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.store_id,
                t.sold_day, t.asof, s.name AS store_name, s.short_name AS store_short
         FROM imei_todo t
         LEFT JOIN stores s ON s.id = t.store_id
         WHERE t.seen=1 AND t.status=?
-          AND {no_live_decl_sql()}
+          AND {no_live_decl_sql()}{city_sql}
         ORDER BY t.own_store, t.model, t.imei
     """
-    params: List[Any] = [STATUS_STOCK]
+    params: List[Any] = [STATUS_STOCK, *city_params]
     if own_store:
         sql = sql.replace("ORDER BY", "AND t.own_store=? ORDER BY")
         params.append(own_store)
