@@ -35,6 +35,15 @@
 
 管理员看成交记录默认今天全店，看垫资默认本月全店，可按地市、区域经理再筛。
 
+## 界面（改前端前先看这几条）
+
+- **断点只有 800 一档**。手机顶部固定两行：第一行品牌 + 登录人 + 退出，第二行导航横滑（左右有渐隐提示）；改布局只在这两档（>800 / ≤800）看，别在中间再加断点。
+- **页头走宏**：`app/templates/_page_head.html` 的 `page_head(title, subtitle, extra_class, subtitle_class)`，筛选用 `{% call %}` 传进去；别再各页手写 `.page-head`。
+- **宽表 = `.table-scroll` + 表格自身 `min-width`**。只给容器 `overflow:auto` 不够：表格 `width:100%` 会先缩到容器宽再排，中文会被压成一字一行。要对照门店名时首列 `position: sticky`，但**带 `rowspan` 的列不要粘**（合并行粘性定位会错位）。
+- **桌面常驻保存条**：`.sticky-save.sticky-always` + `.sticky-save-inner`，列宽用 `--sticky-max`（今日填报 820px，其余跟 `.wrap` 对齐 1180px）。
+- **滚动渐隐必须带降级**：`animation-timeline` 只在 `@supports (animation-timeline: scroll())` 里声明，外面留 `.more-start` / `.more-end` 给 JS 兜底——写在外面会让不支持的浏览器（iOS 18 及更早）把渐隐永久锁死。
+- **静态资源只放真在用的**：`vendor/` 现在只剩 `zxing`（触客扫码），suneditor 2.5MB 已在 V0.4.20 删除。
+
 ## 口径（别改错）
 
 - 只存「日」。累 = 本月 1 号到所选日期合计，月初自动清零

@@ -500,7 +500,10 @@ def test_store_month_matrix_and_total(admin_client):
     assert "示例甲店" in body
     assert TOTAL_HEAD in body  # 合计行只写「合计」，不再带「（已交 N 天）」
     # 未来日期不铺行：最后一行不晚于今天
-    assert (db.today_local() + timedelta(days=1)).isoformat() not in body
+    # 未来日期不铺行：最后一行不晚于今天。只查表格体——页面「下月 ›」链接里本来就有下月 1 号，
+    # 每月最后一天拿整页判断会误报（2026-11-30 踩过）。
+    tbody = body.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+    assert (db.today_local() + timedelta(days=1)).isoformat() not in tbody
 
 
 def test_store_month_view_has_five_columns(admin_client, tmp_db):
