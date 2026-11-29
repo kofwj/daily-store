@@ -95,8 +95,10 @@
     {% endfor %}
   </div>
   {% if edit_col %}
-  <div class="toolbar sticky-save">
-    <button type="submit">保存打分</button>
+  <div class="sticky-save sticky-always">
+    <div class="sticky-save-inner">
+      <button type="submit">保存打分</button>
+    </div>
   </div>
   {% endif %}
 </form>

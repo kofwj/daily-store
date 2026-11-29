@@ -9,43 +9,47 @@
 <body class="{% block body_class %}{% endblock %}">
   {% if g.user %}
   <header class="top">
-    <div class="brand" title="{{ app_summary or '' }} {{ app_built_at or '' }}">{{ brand.title }} <span class="app-ver">{{ app_version }}</span></div>
-    <nav class="nav">
-      {% if not g.user['must_change_pin'] %}
-      {% if g.user['role'] != 'readonly' %}
-      <a href="{{ url_for('today') }}" class="{{ 'active' if request.endpoint == 'today' else '' }}"><span class="full">今日填报</span><span class="short">填报</span></a>
-      {% endif %}
-      {% if g.user['role'] not in ('readonly', 'city') %}
-      <a href="{{ url_for('deal_page') }}" class="{{ 'active' if request.endpoint in ('deal_page', 'deal_records') else '' }}"><span class="full">触客</span><span class="short">触客</span></a>
-      {% endif %}
-      <a href="{{ url_for('advance_page') }}" class="{{ 'active' if request.endpoint in ('advance_page', 'advance_pay', 'advance_sesame_page') else '' }}"><span class="full">垫资</span><span class="short">垫资</span></a>
-      <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint == 'report' else '' }}">报表</a>
-      {% if show_imei_nav %}
-      <a href="{{ url_for('imei_page') }}" class="{{ 'active' if request.endpoint in ('imei_page', 'imei_pool') else '' }}"><span class="full">串码待办</span><span class="short">串码</span></a>
-      {% endif %}
-      {% if modules.get('advisor_score') %}
-      <a href="{{ url_for('advisors_page') }}" class="{{ 'active' if request.endpoint == 'advisors_page' else '' }}"><span class="full">顾问打分</span><span class="short">顾问</span></a>
-      {% endif %}
-      {% if g.user['role'] in ('admin', 'readonly', 'city') %}
-      <a href="{{ url_for('bulletin_page') }}" class="{{ 'active' if request.endpoint == 'bulletin_page' else '' }}"><span class="full">通报表</span><span class="short">通报</span></a>
-      {% if modules.get('sesame_week') %}
-      <a href="{{ url_for('sesame_week_page') }}" class="{{ 'active' if request.endpoint in ('sesame_week_page', 'sesame_week_xlsx') else '' }}"><span class="full">芝麻周报</span><span class="short">芝麻</span></a>
-      {% endif %}
-      {% endif %}
-      {% if g.user['role'] in ('admin', 'city') %}
-      <a href="{{ url_for('compare') }}" class="{{ 'active' if request.endpoint in ('compare', 'compare_xlsx') else '' }}"><span class="full">服务通报</span></a>
-      {% endif %}
-      {% if g.user['role'] == 'admin' %}
-      <a href="{{ url_for('incentive_page') }}" class="{{ 'active' if request.endpoint == 'incentive_page' else '' }}">考核</a>
-      {% endif %}
-      {% endif %}
-      <a href="{{ url_for('settings') }}" class="{{ 'active' if request.endpoint == 'settings' else '' }}">设置</a>
-      <form method="post" action="{{ url_for('logout') }}" class="logout-form">
-        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-        <button type="submit">退出</button>
-      </form>
-    </nav>
-    <div class="who">{{ g.user['display_name'] }}</div>
+    <div class="top-inner">
+      <div class="brand" title="{{ app_summary or '' }} {{ app_built_at or '' }}">{{ brand.title }} <span class="app-ver">{{ app_version }}</span></div>
+      <nav class="nav" aria-label="主导航">
+        {% if not g.user['must_change_pin'] %}
+        {% if g.user['role'] != 'readonly' %}
+        <a href="{{ url_for('today') }}" class="{{ 'active' if request.endpoint == 'today' else '' }}"><span class="full">今日填报</span><span class="short">填报</span></a>
+        {% endif %}
+        {% if g.user['role'] not in ('readonly', 'city') %}
+        <a href="{{ url_for('deal_page') }}" class="{{ 'active' if request.endpoint in ('deal_page', 'deal_records') else '' }}"><span class="full">触客</span><span class="short">触客</span></a>
+        {% endif %}
+        <a href="{{ url_for('advance_page') }}" class="{{ 'active' if request.endpoint in ('advance_page', 'advance_pay', 'advance_sesame_page') else '' }}"><span class="full">垫资</span><span class="short">垫资</span></a>
+        <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint == 'report' else '' }}">报表</a>
+        {% if show_imei_nav %}
+        <a href="{{ url_for('imei_page') }}" class="{{ 'active' if request.endpoint in ('imei_page', 'imei_pool') else '' }}"><span class="full">串码待办</span><span class="short">串码</span></a>
+        {% endif %}
+        {% if modules.get('advisor_score') %}
+        <a href="{{ url_for('advisors_page') }}" class="{{ 'active' if request.endpoint == 'advisors_page' else '' }}"><span class="full">顾问打分</span><span class="short">顾问</span></a>
+        {% endif %}
+        {% if g.user['role'] in ('admin', 'readonly', 'city') %}
+        <a href="{{ url_for('bulletin_page') }}" class="{{ 'active' if request.endpoint == 'bulletin_page' else '' }}"><span class="full">通报表</span><span class="short">通报</span></a>
+        {% if modules.get('sesame_week') %}
+        <a href="{{ url_for('sesame_week_page') }}" class="{{ 'active' if request.endpoint in ('sesame_week_page', 'sesame_week_xlsx') else '' }}"><span class="full">芝麻周报</span><span class="short">芝麻</span></a>
+        {% endif %}
+        {% endif %}
+        {% if g.user['role'] in ('admin', 'city') %}
+        <a href="{{ url_for('compare') }}" class="{{ 'active' if request.endpoint in ('compare', 'compare_xlsx') else '' }}"><span class="full">服务通报</span><span class="short">服务</span></a>
+        {% endif %}
+        {% if g.user['role'] == 'admin' %}
+        <a href="{{ url_for('incentive_page') }}" class="{{ 'active' if request.endpoint == 'incentive_page' else '' }}">考核</a>
+        {% endif %}
+        {% endif %}
+        <a href="{{ url_for('settings') }}" class="{{ 'active' if request.endpoint == 'settings' else '' }}">设置</a>
+      </nav>
+      <div class="top-user">
+        <div class="who">{{ g.user['display_name'] }}</div>
+        <form method="post" action="{{ url_for('logout') }}" class="logout-form">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <button type="submit">退出</button>
+        </form>
+      </div>
+    </div>
   </header>
   {% endif %}
   <main class="wrap">
@@ -72,6 +76,31 @@
       f.appendChild(i);
     }
   }, true);
+  if (!(window.CSS && CSS.supports && CSS.supports('animation-timeline', 'scroll()')) && 'IntersectionObserver' in window) {
+    var nav = document.querySelector('.top .nav');
+    if (nav && nav.firstElementChild && nav.lastElementChild) {
+      var first = nav.firstElementChild, last = nav.lastElementChild;
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          nav.classList.toggle(entry.target === first ? 'more-start' : 'more-end', entry.intersectionRatio < 1);
+        });
+      }, { root: nav, threshold: 1, rootMargin: '1px' });
+      io.observe(first);
+      io.observe(last);
+    }
+  }
+  function syncTableScrollTab() {
+    document.querySelectorAll('.table-scroll').forEach(function (el) {
+      if (el.scrollWidth > el.clientWidth + 1) el.setAttribute('tabindex', '0');
+      else el.removeAttribute('tabindex');
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', syncTableScrollTab);
+  } else {
+    syncTableScrollTab();
+  }
+  window.addEventListener('resize', syncTableScrollTab);
   </script>
   <script src="{{ url_for('static', filename='store-pick.js') }}?v={{ app_version }}" defer></script>
   <script src="{{ url_for('static', filename='copy.js') }}?v={{ app_version }}" defer></script>

@@ -129,7 +129,7 @@
 <details class="card" {{ 'open' if marks and marks[0].pending_n }}>
   <summary>各店标记台数{{ '· 有店标得多' if marks and marks[0].suspicious }}</summary>
   {% if marks %}
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid">
       <thead>
         <tr><th>门店</th><th>待办</th><th>待激活</th><th>已激活</th><th>待激活占比</th></tr>
@@ -155,7 +155,7 @@
 
 <details class="card">
   <summary>判定分布（这台机器现在算哪一档）</summary>
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid">
       <thead><tr><th>判定</th><th>台数</th><th>什么意思</th></tr></thead>
       <tbody>

@@ -1,0 +1,12 @@
+{# 统一页头宏：标题 + 可选副标题 + 右侧筛选/操作区（通过 call 块传入） #}
+{% macro page_head(title, subtitle='', extra_class='', subtitle_class='') -%}
+<div class="page-head{{ ' ' ~ extra_class if extra_class else '' }}">
+  <div class="page-title">
+    <h1>{{ title }}</h1>
+    {% if subtitle %}
+    <p class="muted{{ ' ' ~ subtitle_class if subtitle_class else '' }}">{{ subtitle }}</p>
+    {% endif %}
+  </div>
+  {% if caller is defined %}{{ caller() }}{% endif %}
+</div>
+{%- endmacro %}

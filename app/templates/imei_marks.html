@@ -23,7 +23,7 @@
 <div class="card">
   <h2>当前标记 <span class="muted">{{ rows|length }} 台</span></h2>
   {% if rows %}
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid">
       <thead>
         <tr>
@@ -89,7 +89,7 @@
   <h2>标记留痕 <span class="muted">最近 {{ logs|length }} 条</span></h2>
   <p class="muted">谁、什么时候、做了什么、原值 → 新值。审计只增不改，撤销也不删历史。</p>
   {% if logs %}
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid">
       <thead>
         <tr>

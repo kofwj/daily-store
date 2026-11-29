@@ -63,7 +63,7 @@
 <p class="muted">池子是空的。导入一份库存明细（含「串码标签」列）就会填上。</p>
 {% endif %}
 {% endif %}
-<div class="report-table-scroll">
+<div class="table-scroll">
   <table class="data report-grid">
     <thead>
       {% if tab == 'unmapped' %}
@@ -110,7 +110,7 @@
 {% for group in groups %}
 <div class="card">
   {% if group.key %}<h2>{{ group.key }} <span class="muted">{{ group.rows|length }} 台</span></h2>{% endif %}
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid imei-grid">
       {% if tab in ('unmapped', 'gap') %}
       <thead>

@@ -1,16 +1,15 @@
 {% extends "base.html" %}
+{% from "_page_head.html" import page_head %}
 {% from "_store_picker.html" import store_picker %}
 {% block title %}报表 · {{ store.short_name or store.name }}{% endblock %}
 {% block body_class %}report-page-body{% endblock %}
 {% block body %}
 <div class="report-page">
-  <div class="report-head">
-    <div class="report-title">
-      <h1>{{ store.short_name or store.name }}</h1>
-      {% if store.short_name and store.short_name != store.name %}
-      <p class="muted report-fullname">{{ store.name }}</p>
-      {% endif %}
-    </div>
+  {% call page_head(
+      store.short_name or store.name,
+      store.name if (store.short_name and store.short_name != store.name) else '',
+      subtitle_class='report-fullname'
+  ) %}
     <form method="get" class="page-filters">
       {% if stores|length > 1 %}
       <label class="filter">
@@ -41,7 +40,7 @@
         <a class="btn ghost" href="{{ url_for('report_xlsx', store_id=store.id, start=start.isoformat(), end=end.isoformat()) }}">导出 Excel</a>
       </div>
     </form>
-  </div>
+  {% endcall %}
 
   <div class="kpi-row report-kpis">
     <div class="kpi">
@@ -92,7 +91,7 @@
   <p class="muted report-note">日均 = 区间合计 ÷ 已提交天数。</p>
   {% else %}
   <div class="card report-table-card">
-    <div class="report-table-scroll">
+    <div class="table-scroll">
     <table class="data report-grid">
       <thead>
         <tr>

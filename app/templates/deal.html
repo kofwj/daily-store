@@ -1,16 +1,15 @@
 {% extends "base.html" %}
+{% from "_page_head.html" import page_head %}
 {% from "_store_picker.html" import store_picker %}
 {% block title %}触客播报 · {{ store.short_name or store.name }}{% endblock %}
 {% block body_class %}deal-page-body{% endblock %}
 {% block body %}
 <div class="deal-page">
-  <div class="deal-head">
-    <div class="deal-title">
-      <h1>{{ store.short_name or store.name }}</h1>
-      {% if store.short_name and store.short_name != store.name %}
-      <p class="muted deal-fullname">{{ store.name }}</p>
-      {% endif %}
-    </div>
+  {% call page_head(
+      store.short_name or store.name,
+      store.name if (store.short_name and store.short_name != store.name) else '',
+      subtitle_class='deal-fullname'
+  ) %}
     {% if stores|length > 1 %}
     <form method="get" class="page-filters">
       <label class="filter">
@@ -19,7 +18,7 @@
       </label>
     </form>
     {% endif %}
-  </div>
+  {% endcall %}
 
   <div class="kpi-row deal-head-kpis">
     <div class="kpi"><div class="muted">今日触客</div><div class="kpi-num">{{ mine_today.total }}</div><div class="muted">成交 {{ mine_today.closed }} · {{ mine_today.rate }}</div></div>
@@ -109,7 +108,9 @@
       <button type="submit">生成播报</button>
     </div>
     <div class="sticky-save">
-      <button type="submit">生成播报</button>
+      <div class="sticky-save-inner">
+        <button type="submit">生成播报</button>
+      </div>
     </div>
   </form>
   {% else %}

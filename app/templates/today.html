@@ -1,15 +1,14 @@
 {% extends "base.html" %}
+{% from "_page_head.html" import page_head %}
 {% from "_store_picker.html" import store_picker %}
 {% block title %}今日填报 · {{ store.short_name or store.name }}{% endblock %}
 {% block body_class %}today-page{% endblock %}
 {% block body %}
-<div class="page-head today-head">
-  <div class="page-title">
-    <h1>{{ store.short_name or store.name }}</h1>
-    {% if store.short_name and store.short_name != store.name %}
-    <p class="muted">{{ store.name }}</p>
-    {% endif %}
-  </div>
+{% call page_head(
+    store.short_name or store.name,
+    store.name if (store.short_name and store.short_name != store.name) else '',
+    extra_class='today-head'
+) %}
   <form method="get" class="page-filters">
     {% if stores|length > 1 %}
     <label class="filter">
@@ -22,7 +21,7 @@
       <input type="date" name="date" value="{{ biz_date.isoformat() }}" onchange="this.form.submit()">
     </label>
   </form>
-</div>
+{% endcall %}
 {% if report %}
 <p class="muted">{{ report.submitter_name or '未知' }} · {{ report.submitted_at }} 提交。</p>
 {% endif %}
@@ -70,6 +69,7 @@
       {% if section.header %}
       <div class="section-title">{{ section.header }}</div>
       {% endif %}
+      <div class="metric-group">
       {% for item in section.rows %}
       <div class="metric">
         <div class="metric-label">
@@ -84,6 +84,7 @@
         </div>
       </div>
       {% endfor %}
+      </div>
     {% endfor %}
     <p>
       <label>备注（不进群，只给自己看）</label>
@@ -93,8 +94,10 @@
       <button type="submit" {% if not can_edit %}disabled title="店员只能改当天或本月（需管理员开启）"{% endif %}>保存并生成播报</button>
     </div>
   </div>
-  <div class="sticky-save">
-    <button type="submit" {% if not can_edit %}disabled title="店员只能改当天或本月（需管理员开启）"{% endif %}>保存并生成播报</button>
+  <div class="sticky-save sticky-always">
+    <div class="sticky-save-inner">
+      <button type="submit" {% if not can_edit %}disabled title="店员只能改当天或本月（需管理员开启）"{% endif %}>保存并生成播报</button>
+    </div>
   </div>
 </form>
 

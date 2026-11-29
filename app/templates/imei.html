@@ -13,7 +13,7 @@
   - 管理员那套（导入清单 / 各子台账 / 各店标记台数 / 导出）整体搬到 `/imei/admin`。
 #}
 {% macro todo_table(rows, pending=False) %}
-<div class="report-table-scroll">
+<div class="table-scroll">
   <table class="data report-grid imei-grid">
     <thead>
       <tr>
@@ -264,7 +264,7 @@
 {% if claims %}
 <details class="card" open>
   <summary>本店代办（其他店售出）{{ claims|length }} 台</summary>
-  <div class="report-table-scroll">
+  <div class="table-scroll">
     <table class="data report-grid">
       <thead>
         <tr><th>串码</th><th>机型</th><th>售出店</th><th>售出日</th><th>代办店</th><th>提交结论</th><th>时间</th></tr>

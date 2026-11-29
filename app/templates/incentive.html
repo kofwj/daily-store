@@ -1,13 +1,11 @@
 {% extends "base.html" %}
+{% from "_page_head.html" import page_head %}
 {% block title %}月度考核{% endblock %}
 {% block body %}
-<div class="page-head">
-  <div class="page-title">
-    <h1>月度考核</h1>
-    <p class="muted">
-      截至 {{ as_of }}。考核、垫资按本月；酬金开票按上月（{{ invoice_month.strftime('%Y-%m') }}）。
-    </p>
-  </div>
+{% call page_head(
+    '月度考核',
+    '截至 ' ~ as_of ~ '。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。'
+) %}
   <form method="get" class="page-filters">
     <label class="filter">
       <span>月份</span>
@@ -16,7 +14,7 @@
     <a class="btn ghost" href="{{ url_for('incentive_xlsx', month=month.strftime('%Y-%m')) }}">导出结算底稿</a>
     <a class="btn ghost" href="{{ url_for('invoice_zip', month=invoice_month.strftime('%Y-%m')) }}">导出上月开票</a>
   </form>
-</div>
+{% endcall %}
 <div class="kpi-row">
   <div class="kpi"><div class="muted">达标门店</div><div class="kpi-num">{{ totals.passed }} / {{ totals.reported }}</div><div class="muted">已交 {{ totals.reported }} / {{ rows|length }}</div></div>
   <div class="kpi"><div class="muted">门店奖励</div><div class="kpi-num">{{ totals.store_reward }}</div></div>
@@ -24,95 +22,99 @@
   <div class="kpi"><div class="muted">顾问扣罚</div><div class="kpi-num">{{ totals.advisor_penalty }}</div></div>
 </div>
 
-<div class="card" style="overflow:auto">
-  <table class="data">
-    <thead>
-      <tr>
-        <th>门店</th>
-        <th>方案</th>
-        <th>AI</th>
-        <th>金币直降</th>
-        <th>合计</th>
-        <th>结果</th>
-        <th>奖门店</th>
-        <th>罚门店</th>
-        <th>罚顾问</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for row in rows %}
-      <tr>
-        <td>
-          {{ row.name }}
-          <div class="muted">店长 {{ row.store_manager or '—' }}</div>
-        </td>
-        <td>
-          {{ row.scheme }}
-          <div class="muted">{% if row.advisor_name %}顾问 {{ row.advisor_name }}{% else %}无顾问{% endif %}</div>
-        </td>
-        <td>{{ row.ai }}</td>
-        <td>{{ row.new_cut }}</td>
-        <td>{{ row.total }}</td>
-        <td>
-          <span class="status {{ 'done' if row.passed else ('miss' if not row.reported else 'wait') }}">{{ row.label }}</span>
-          <div class="muted">{{ row.reason }}</div>
-        </td>
-        <td>{% if row.store_reward %}{{ row.store_reward }}{% else %}—{% endif %}</td>
-        <td>{% if row.store_penalty %}{{ row.store_penalty }}{% else %}—{% endif %}</td>
-        <td>{% if row.advisor_penalty %}{{ row.advisor_penalty }}{% else %}—{% endif %}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<div class="card">
+  <div class="table-scroll" role="region" aria-label="门店月度考核明细">
+    <table class="data incentive-table">
+      <thead>
+        <tr>
+          <th>门店</th>
+          <th>方案</th>
+          <th>AI</th>
+          <th>金币直降</th>
+          <th>合计</th>
+          <th>结果</th>
+          <th>奖门店</th>
+          <th>罚门店</th>
+          <th>罚顾问</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>
+            {{ row.name }}
+            <div class="muted">店长 {{ row.store_manager or '—' }}</div>
+          </td>
+          <td>
+            {{ row.scheme }}
+            <div class="muted">{% if row.advisor_name %}顾问 {{ row.advisor_name }}{% else %}无顾问{% endif %}</div>
+          </td>
+          <td>{{ row.ai }}</td>
+          <td>{{ row.new_cut }}</td>
+          <td>{{ row.total }}</td>
+          <td>
+            <span class="status {{ 'done' if row.passed else ('miss' if not row.reported else 'wait') }}">{{ row.label }}</span>
+            <div class="muted">{{ row.reason }}</div>
+          </td>
+          <td>{% if row.store_reward %}{{ row.store_reward }}{% else %}—{% endif %}</td>
+          <td>{% if row.store_penalty %}{{ row.store_penalty }}{% else %}—{% endif %}</td>
+          <td>{% if row.advisor_penalty %}{{ row.advisor_penalty }}{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
-<div class="card" style="overflow:auto">
+<div class="card">
   <div class="board-rank-head">
     <h2>结算底稿预览</h2>
     <a class="btn ghost" href="{{ url_for('incentive_xlsx', month=month.strftime('%Y-%m')) }}">导出 Excel</a>
   </div>
   <p class="muted">AI、奖惩、垫资是 {{ month.strftime('%Y-%m') }}；开票/房补是 {{ invoice_month.strftime('%Y-%m') }}。</p>
-  <table class="data board-table">
-    <thead>
-      <tr>
-        <th class="left">区域经理</th>
-        <th class="left">门店</th>
-        <th>类别</th>
-        <th>酬金目标</th>
-        <th>AI目标</th>
-        <th>金币直降</th>
-        <th>AI</th>
-        <th>考核奖惩</th>
-        <th>开票</th>
-        <th>房补</th>
-        <th>垫资</th>
-        <th>搭载率</th>
-        <th></th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for grp in settle_groups %}
-      {% for r in grp.stores %}
-      <tr>
-        {% if loop.first %}
-        <td rowspan="{{ grp.stores|length }}">{{ grp.manager }}</td>
-        {% endif %}
-        <td class="left">{{ r.store.name }}{% if not r.reported %} <span class="miss-tag">未交</span>{% endif %}</td>
-        <td>{{ r.grade }}</td>
-        <td>{{ r.commission_target }}</td>
-        <td>{{ r.ai_target }}</td>
-        <td>{{ r.new_cut }}</td>
-        <td>{{ r.ai }}</td>
-        <td class="{{ 'pos' if r.reported and r.net > 0 else ('neg' if r.reported and r.net < 0 else '') }}">{% if r.reported %}{{ r.net }}{% else %}—{% endif %}</td>
-        <td class="fill">{% if r.invoice_total %}{{ '%.2f'|format(r.invoice_total) }}{% endif %}</td>
-        <td class="fill">{% if r.housing %}{{ '%.2f'|format(r.housing) }}{% endif %}</td>
-        <td class="fill">{% if r.advance %}{{ '%.2f'|format(r.advance) }}{% endif %}</td>
-        <td class="fill"></td>
-        <td><a href="{{ url_for('invoice_page', month=invoice_month.strftime('%Y-%m'), store_id=r.store.id) }}">开票</a></td>
-      </tr>
-      {% endfor %}
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-scroll" role="region" aria-label="结算底稿预览">
+    <table class="data board-table">
+      <thead>
+        <tr>
+          <th class="left">区域经理</th>
+          <th class="left">门店</th>
+          <th>类别</th>
+          <th class="num">酬金目标</th>
+          <th class="num">AI目标</th>
+          <th class="num">金币直降</th>
+          <th class="num">AI</th>
+          <th class="num">考核奖惩</th>
+          <th class="num">开票</th>
+          <th class="num">房补</th>
+          <th class="num">垫资</th>
+          <th class="num">搭载率</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for grp in settle_groups %}
+        {% for r in grp.stores %}
+        <tr>
+          {% if loop.first %}
+          <td rowspan="{{ grp.stores|length }}">{{ grp.manager }}</td>
+          {% endif %}
+          <td class="left">{{ r.store.name }}{% if not r.reported %} <span class="miss-tag">未交</span>{% endif %}</td>
+          <td>{{ r.grade }}</td>
+          <td class="num">{{ r.commission_target }}</td>
+          <td class="num">{{ r.ai_target }}</td>
+          <td class="num">{{ r.new_cut }}</td>
+          <td class="num">{{ r.ai }}</td>
+          <td class="num {{ 'pos' if r.reported and r.net > 0 else ('neg' if r.reported and r.net < 0 else '') }}">{% if r.reported %}{{ r.net }}{% else %}—{% endif %}</td>
+          <td class="num fill">{% if r.invoice_total %}{{ '%.2f'|format(r.invoice_total) }}{% endif %}</td>
+          <td class="num fill">{% if r.housing %}{{ '%.2f'|format(r.housing) }}{% endif %}</td>
+          <td class="num fill">{% if r.advance %}{{ '%.2f'|format(r.advance) }}{% endif %}</td>
+          <td class="num fill"></td>
+          <td><a href="{{ url_for('invoice_page', month=invoice_month.strftime('%Y-%m'), store_id=r.store.id) }}">开票</a></td>
+        </tr>
+        {% endfor %}
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 {% endblock %}
