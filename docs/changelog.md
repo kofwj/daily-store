@@ -6,6 +6,13 @@
 
 ---
 
+## 2026-12-01
+- V5 搭载率考核 V0.5.00（南通主控 13 店启用搭载率计分，接入交易流水手机净销量与自动日更；店员有感＝今日填报第 4 张卡改为「业务搭载率」，不再显示作废的旧奖罚金额；管理员有感＝考核页新增 V5 搭载率考核区与交易流水导入页，支持确认/锁月/解锁与导出数值列；不影响 2026-10 及以前任何历史数据）：
+  - **数据模型（迁移 22）**：`stores` 补 `v5_scheme / v5_category / v5_from_month / affiliated_to` 4 列；新建 `store_carry_import / store_carry_rows / store_month_phone_sales / store_month_carry / store_carry_audit` 5 张表；按私有种子 `app/stores_v5_seed.py` 按 `code` 回填南通 14 店与泰州 10 店，补建 `zhongnan-dayoujing`；`backup.py` `OPTIONAL_TABLES` 同步补齐。
+  - **计分与流水导入**：`v5_score.py` 按 `Decimal + ROUND_HALF_UP` 先取搭载率到 0.1% 再算分（15% 保底 40 分、35% 满分 100 分、每 1% 3 分）；`db_carry.py` 固定 7 码分子（AI / 直降三码 / 顺差让利 / 送 2G / 低销迎回）；交易流水解析用 `ws.reset_dimensions()` 防错标、退货销量取绝对值防负负得正、并按 `(单据编码, 单据类型, IMEI)` 跨文件去重（解决 `1107` 与 `1109` 等区间重叠文件重复计数问题）。
+  - **页面与自动日更**：`/incentive` 展示 V5 搭载率表（门店全称、分子明细与分母来源弹层、快照时间、重算/确认/锁月/解锁）、排除圆融、隐藏 V5 月的旧奖罚卡；`/incentive/sales` 支持多文件上传、按批次删除、未建档 CSV 导出；`incentive.xlsx` 右侧追加 4 列硬编码数值；`/today` 第 4 张卡对 V5 店只显示搭载率（不露店长考核分）、圆融隐藏、泰州与历史月保留旧卡；`scripts/carry_import.py --skip-dup` 已接入每日 08:00 自动日更。
+  - **部署保护**：`scripts/sync_to_vps.sh` 为 `app/stores_v5_seed.py` 增加 `--exclude` 与 `--filter 'P ...'`；首次部署须先手工上传 `app/stores_v5_seed.py` 到服务器。
+
 ## 2026-11-29
 - 界面 V0.4.20（手机端导航、考核表、今日填报三处修好；店员有感＝手机上第一行能看见自己是谁、退出点得到，考核表能横滑看完，今日填报填完随手能保存）：
   - **服务通报入口**：补 `<span class="short">服务</span>`，≤800px 下不再是 16×12px 的空白可点区
