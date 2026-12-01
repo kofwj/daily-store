@@ -375,3 +375,36 @@ def test_carry_import_cli_skip_dup(tmp_db, tmp_path):
     assert mod.main(["--month", "2026-11", str(f)]) == 0
     assert mod.main(["--month", "2026-11", str(f)]) == 1
     assert mod.main(["--month", "2026-11", "--skip-dup", str(f)]) == 0
+
+
+def test_mixed_empty_order_no_not_dropped(tmp_db):
+    """同一份流水里混有带单据编码与空单据编码的行，空编码行不得被静默漏计。"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    header = [""] * 64
+    header[0], header[1], header[3], header[11], header[44], header[59], header[63] = (
+        "单据类型", "单据编码", "完成日期", "门店名称", "品类", "IMEI", "销量"
+    )
+    ws.append(header)
+    with db.get_db() as conn:
+        a, _ = _enable_sample_v5(conn)
+        for doctype, order_no, imei, qty in [
+            ("零售单", "RL1001", "8600010", 1),
+            ("零售单", "", "8600011", 1),
+            ("零售单", "", "8600012", 1),
+            ("零售退货", "", "8600011", -1),
+        ]:
+            r = [""] * 64
+            r[0], r[1], r[3], r[11], r[44], r[59], r[63] = (
+                doctype, order_no, "2026/11/18", a["name"], "手机", imei, qty
+            )
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        db_carry.import_transaction_file(conn, "2026-11", "mixed.xlsx", buf.getvalue())
+        ps = conn.execute(
+            "SELECT sales_count, refund_count, net_count FROM store_month_phone_sales WHERE month='2026-11' AND store_id=?",
+            (a["id"],),
+        ).fetchone()
+        assert (ps["sales_count"], ps["refund_count"], ps["net_count"]) == (3, 1, 2)

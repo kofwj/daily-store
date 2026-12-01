@@ -200,7 +200,7 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
                 if okey in entry["_seen"]:
                     continue
                 entry["_seen"].add(okey)
-                entry["orders"].append([order_no, doctype, imei, qty])
+            entry["orders"].append([order_no, doctype, imei, qty])
             if doctype == "零售单":
                 entry["sales"] += qty
             else:
@@ -281,10 +281,11 @@ def _recompute_phone_sales(
                     parsed_orders = None
             if parsed_orders:
                 for order_no, doctype, imei, qty in parsed_orders:
-                    okey = (str(order_no), str(doctype), str(imei))
-                    if okey in seen_orders:
-                        continue
-                    seen_orders.add(okey)
+                    if order_no:
+                        okey = (str(order_no), str(doctype), str(imei))
+                        if okey in seen_orders:
+                            continue
+                        seen_orders.add(okey)
                     q = abs(int(qty))
                     if doctype == "零售单":
                         sales_total += q
