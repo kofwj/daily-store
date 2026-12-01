@@ -11,18 +11,150 @@
       <span>月份</span>
       <input type="month" name="month" value="{{ month.strftime('%Y-%m') }}" onchange="this.form.submit()">
     </label>
+    {% if carry.active %}
+    <a class="btn" href="{{ url_for('incentive_sales_page', month=month_text) }}">导入交易流水</a>
+    {% endif %}
     <a class="btn ghost" href="{{ url_for('incentive_xlsx', month=month.strftime('%Y-%m')) }}">导出结算底稿</a>
     <a class="btn ghost" href="{{ url_for('invoice_zip', month=invoice_month.strftime('%Y-%m')) }}">导出上月开票</a>
   </form>
 {% endcall %}
-<div class="kpi-row">
-  <div class="kpi"><div class="muted">达标门店</div><div class="kpi-num">{{ totals.passed }} / {{ totals.reported }}</div><div class="muted">已交 {{ totals.reported }} / {{ rows|length }}</div></div>
-  <div class="kpi"><div class="muted">门店奖励</div><div class="kpi-num">{{ totals.store_reward }}</div></div>
-  <div class="kpi"><div class="muted">门店扣罚</div><div class="kpi-num">{{ totals.store_penalty }}</div></div>
-  <div class="kpi"><div class="muted">顾问扣罚</div><div class="kpi-num">{{ totals.advisor_penalty }}</div></div>
-</div>
 
+{% if carry.active %}
 <div class="card">
+  <div class="board-rank-head">
+    <div>
+      <h2>V5 搭载率考核（{{ month_text }}）</h2>
+      <p class="muted">满分 35%（100 分），保底 15%（40 分），每 1% 计 3 分；分子含 AI / 直降 / 顺差 / 2G / 迎回五类。{% if carry.updated_at %} 快照更新于 {{ carry.updated_at[:16] }}（日报新增后点「重算本月」刷新）。{% endif %}</p>
+    </div>
+    <div class="toolbar" style="margin:0">
+      {% if not carry.locked %}
+      <form method="post" action="{{ url_for('incentive_carry_action') }}" style="display:inline" onsubmit="return confirm('确认重算 {{ month_text }}？未锁月的已确认门店将退回草稿，已锁月不受影响。')">
+        <input type="hidden" name="month" value="{{ month_text }}">
+        <input type="hidden" name="action" value="recalc">
+        <button type="submit" class="ghost">重算本月</button>
+      </form>
+      <form method="post" action="{{ url_for('incentive_carry_action') }}" style="display:inline">
+        <input type="hidden" name="month" value="{{ month_text }}">
+        <input type="hidden" name="action" value="confirm">
+        <button type="submit" class="ghost">确认本月</button>
+      </form>
+      <form method="post" action="{{ url_for('incentive_carry_action') }}" style="display:inline" onsubmit="return confirm('确认锁定 {{ month_text }}？锁月后本月考核将变为只读，禁止导入和重算。')">
+        <input type="hidden" name="month" value="{{ month_text }}">
+        <input type="hidden" name="action" value="lock">
+        <button type="submit">锁月</button>
+      </form>
+      {% else %}
+      <span class="status carry-locked">已锁定</span>
+      <details class="v5-inline-details">
+        <summary class="btn ghost">解锁</summary>
+        <form method="post" action="{{ url_for('incentive_carry_action') }}" class="v5-pop-form">
+          <input type="hidden" name="month" value="{{ month_text }}">
+          <input type="hidden" name="action" value="unlock">
+          <input type="text" name="reason" required placeholder="填写解锁原因（写入审计）" maxlength="100">
+          <button type="submit">确认解锁</button>
+        </form>
+      </details>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if not carry.seed_configured %}
+  <div class="flash warn" style="margin-top:12px">V5 名单未配置（缺少 <code>app/stores_v5_seed.py</code>），当前无 V5 计分门店。</div>
+  {% elif carry.rows %}
+  <div class="kpi-row" style="margin-top:12px">
+    <div class="kpi"><div class="muted">已计分</div><div class="kpi-num">{{ carry.kpi.scored }} / {{ carry.kpi.total }}</div></div>
+    <div class="kpi"><div class="muted">平均得分</div><div class="kpi-num">{{ '%.1f'|format(carry.kpi.avg_score) if carry.kpi.avg_score is not none else '—' }}</div></div>
+    <div class="kpi"><div class="muted">满分店数</div><div class="kpi-num">{{ carry.kpi.full_count }}</div></div>
+    <div class="kpi"><div class="muted">低于 15%</div><div class="kpi-num">{{ carry.kpi.low_count }}</div></div>
+    <div class="kpi"><div class="muted">分母未导入</div><div class="kpi-num">{{ carry.kpi.missing_denom }}</div></div>
+  </div>
+
+  <div class="table-scroll" role="region" aria-label="V5 搭载率考核明细">
+    <table class="data v5-carry-table">
+      <thead>
+        <tr>
+          <th>门店</th>
+          <th>AI</th>
+          <th>直降</th>
+          <th>顺差</th>
+          <th>2G</th>
+          <th>迎回</th>
+          <th>分子合计</th>
+          <th>手机净销量</th>
+          <th>搭载率</th>
+          <th>得分</th>
+          <th>状态</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in carry.rows %}
+        <tr>
+          <td><strong>{{ r.name }}</strong></td>
+          <td>{{ r.n_ai }}</td>
+          <td>{{ r.n_cut }}</td>
+          <td>{{ r.n_rebate }}</td>
+          <td>{{ r.n_gift2g }}</td>
+          <td>{{ r.n_welcome }}</td>
+          <td><strong>{{ r.numerator }}</strong></td>
+          <td>{% if r.denominator is not none %}{{ r.denominator }}{% else %}<span class="neg">未导入</span>{% endif %}</td>
+          <td>{% if r.rate is not none %}{{ '%.1f%%'|format(r.rate * 100) }}{% else %}—{% endif %}</td>
+          <td><strong>{% if r.score is not none %}{{ '%.1f'|format(r.score) }}{% else %}—{% endif %}</strong></td>
+          <td>
+            <span class="status carry-{{ r.state|lower }}">{{ r.state_label }}</span>
+          </td>
+          <td class="v5-ops">
+            <details class="v5-inline-details">
+              <summary>分子明细</summary>
+              <div class="v5-pop-box">
+                {% for k, v in r.detail.items() %}
+                <div><code>{{ k }}</code>：{{ v }}</div>
+                {% endfor %}
+              </div>
+            </details>
+            <details class="v5-inline-details">
+              <summary>分母来源</summary>
+              <div class="v5-pop-box">
+                {% if r.sources %}
+                  {% for s in r.sources %}
+                  <div>#{{ s.batch_id }} {{ s.filename }}（售{{ s.sales_count }}/退{{ s.refund_count }}，{{ s.importer_name or 'CLI' }} {{ s.imported_at[:16] }}）</div>
+                  {% endfor %}
+                {% else %}
+                  <div class="muted">尚未导入交易流水</div>
+                {% endif %}
+                {% if not carry.locked %}
+                <form method="post" action="{{ url_for('incentive_carry_action') }}" class="v5-pop-form">
+                  <input type="hidden" name="month" value="{{ month_text }}">
+                  <input type="hidden" name="action" value="manual_denom">
+                  <input type="hidden" name="store_id" value="{{ r.store_id }}">
+                  <input type="number" name="net_count" min="0" value="{{ r.denominator if r.denominator is not none else 0 }}" required style="width:72px">
+                  <input type="text" name="reason" required placeholder="手工改分母原因" maxlength="80">
+                  <button type="submit" class="ghost">改分母</button>
+                </form>
+                {% endif %}
+              </div>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin-top:8px">当前账号下无 V5 计分门店。</p>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if not (carry.active and carry.rows) %}
+<div class="card">
+  <h2>月度奖罚判定</h2>
+  <div class="kpi-row" style="margin-top:10px">
+    <div class="kpi"><div class="muted">达标门店</div><div class="kpi-num">{{ totals.passed }} / {{ totals.reported }}</div><div class="muted">已交 {{ totals.reported }} / {{ rows|length }}</div></div>
+    <div class="kpi"><div class="muted">门店奖励</div><div class="kpi-num">{{ totals.store_reward }}</div></div>
+    <div class="kpi"><div class="muted">门店扣罚</div><div class="kpi-num">{{ totals.store_penalty }}</div></div>
+    <div class="kpi"><div class="muted">顾问扣罚</div><div class="kpi-num">{{ totals.advisor_penalty }}</div></div>
+  </div>
   <div class="table-scroll" role="region" aria-label="门店月度考核明细">
     <table class="data incentive-table">
       <thead>
@@ -65,6 +197,7 @@
     </table>
   </div>
 </div>
+{% endif %}
 
 <div class="card">
   <div class="board-rank-head">
@@ -94,6 +227,7 @@
       <tbody>
         {% for grp in settle_groups %}
         {% for r in grp.stores %}
+        {% set cv = carry.by_store_id.get(r.store.id) if carry.active else None %}
         <tr>
           {% if loop.first %}
           <td rowspan="{{ grp.stores|length }}">{{ grp.manager }}</td>
@@ -108,7 +242,7 @@
           <td class="num fill">{% if r.invoice_total %}{{ '%.2f'|format(r.invoice_total) }}{% endif %}</td>
           <td class="num fill">{% if r.housing %}{{ '%.2f'|format(r.housing) }}{% endif %}</td>
           <td class="num fill">{% if r.advance %}{{ '%.2f'|format(r.advance) }}{% endif %}</td>
-          <td class="num fill"></td>
+          <td class="num fill">{% if cv and cv.rate is not none %}{{ '%.1f%%'|format(cv.rate * 100) }}{% endif %}</td>
           <td><a href="{{ url_for('invoice_page', month=invoice_month.strftime('%Y-%m'), store_id=r.store.id) }}">开票</a></td>
         </tr>
         {% endfor %}

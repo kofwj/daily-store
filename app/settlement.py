@@ -139,21 +139,26 @@ def group_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return groups
 
 
-def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
+def build_settlement_xlsx(
+    conn,
+    stores: Sequence[Any],
+    as_of: date,
+    carry_by_store: Dict[int, Dict[str, Any]] | None = None,
+) -> bytes:
     rows = build_settlement_rows(conn, stores, as_of)
     groups = group_rows(rows)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "移动接入"
     title = f"{as_of.month}月门店运营中心运营商绩效"
-    ws.merge_cells("A1:S1")
+    ws.merge_cells("A1:W1")
     ws["A1"] = title
     ws["A1"].font = Font(bold=True, size=16, color="FFFFFF")
     ws["A1"].fill = HEADER_FILL
     ws["A1"].alignment = CENTER
     ws.row_dimensions[1].height = 28
 
-    for col in range(1, 20):
+    for col in range(1, 24):
         for row in range(2, 5):
             cell = ws.cell(row, col)
             cell.fill = HEADER_FILL
@@ -170,6 +175,7 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
     ws.merge_cells("O2:Q2")
     ws.merge_cells("R2:R4")
     ws.merge_cells("S2:S4")
+    ws.merge_cells("T2:W2")
     ws["A2"] = "区域经理"
     ws["B2"] = "门店名称"
     ws["C2"] = "门店类别"
@@ -179,6 +185,7 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
     ws["O2"] = "业务搭载率（20%）"
     ws["R2"] = "运营商奖励"
     ws["S2"] = "考核奖惩"
+    ws["T2"] = "V5 搭载率考核（数值）"
 
     mid = {
         "E3": "酬金目标",
@@ -192,6 +199,10 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
         "O3": "搭载率目标",
         "P3": "实际搭载率",
         "Q3": "得分",
+        "T3": "搭载率",
+        "U3": "得分",
+        "V3": "分母来源",
+        "W3": "状态",
     }
     for coord, text in mid.items():
         ws[coord] = text
@@ -207,6 +218,10 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
     ws.merge_cells("O3:O4")
     ws.merge_cells("P3:P4")
     ws.merge_cells("Q3:Q4")
+    ws.merge_cells("T3:T4")
+    ws.merge_cells("U3:U4")
+    ws.merge_cells("V3:V4")
+    ws.merge_cells("W3:W4")
     ws["L3"] = "完成"
     ws["L4"] = "直降"
     ws["M4"] = "AI手机"
@@ -214,10 +229,11 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
     current = 5
     subtotal_rows: List[int] = []
     all_store_rows: List[int] = []
+    carry_map = carry_by_store or {}
     for group in groups:
         start = current
         for data in group["stores"]:
-            _write_store_row(ws, current, group["manager"], data)
+            _write_store_row(ws, current, group["manager"], data, carry_map.get(int(data["store"]["id"])))
             all_store_rows.append(current)
             current += 1
         end = current - 1
@@ -229,11 +245,11 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
         current += 1
 
     ws.freeze_panes = "A5"
-    ws.auto_filter.ref = f"A4:S{max(4, current - 1)}"
+    ws.auto_filter.ref = f"A4:W{max(4, current - 1)}"
     widths = {
         "A": 12, "B": 36, "C": 8, "D": 8, "E": 12, "F": 12, "G": 16, "H": 10,
         "I": 12, "J": 10, "K": 14, "L": 8, "M": 8, "N": 8, "O": 10, "P": 12,
-        "Q": 8, "R": 12, "S": 12,
+        "Q": 8, "R": 12, "S": 12, "T": 10, "U": 10, "V": 24, "W": 12,
     }
     for col_letter, width in widths.items():
         ws.column_dimensions[col_letter].width = width
@@ -270,7 +286,13 @@ def build_settlement_xlsx(conn, stores: Sequence[Any], as_of: date) -> bytes:
     return buf.getvalue()
 
 
-def _write_store_row(ws, row: int, manager: str, data: Dict[str, Any]) -> None:
+def _write_store_row(
+    ws,
+    row: int,
+    manager: str,
+    data: Dict[str, Any],
+    carry: Dict[str, Any] | None = None,
+) -> None:
     store = data["store"]
     grade = data["grade"]
     ws[f"A{row}"] = manager
@@ -305,19 +327,32 @@ def _write_store_row(ws, row: int, manager: str, data: Dict[str, Any]) -> None:
     ws[f"R{row}"] = f"={bonus_formula(f'I{row}', grade)}"
     ws[f"S{row}"] = data["net"]
     ws[f"S{row}"].comment = Comment(f"{data['label']} · {data['money_text']}", "store-daily")
-    for col in range(1, 20):
+    # V5 搭载率考核 4 列（写死数值，不用 Excel 公式）
+    if carry:
+        ws[f"T{row}"] = carry["rate"]
+        ws[f"U{row}"] = carry["score"]
+        ws[f"V{row}"] = carry["source_summary"]
+        ws[f"W{row}"] = carry["state_label"]
+    else:
+        ws[f"T{row}"] = None
+        ws[f"U{row}"] = None
+        ws[f"V{row}"] = ""
+        ws[f"W{row}"] = ""
+    for col in range(1, 24):
         cell = ws.cell(row, col)
         cell.border = THIN
-        cell.alignment = LEFT if col == 2 else CENTER
+        cell.alignment = LEFT if col in (2, 22) else CENTER
         if col in (6, 7, 8, 16):
             cell.fill = INPUT_FILL
             cell.number_format = "0.00"
         if col in (5, 9, 18, 19):
             cell.number_format = "0.00"
-        if col in (4, 10, 14, 17):
+        if col in (4, 10, 14, 17, 21):
             cell.number_format = "0.0"
         if col == 15:
             cell.number_format = "0%"
+        if col == 20 and cell.value is not None:
+            cell.number_format = "0.0%"
 
 
 def _write_total_row(ws, row: int, label: str, start: int, end: int) -> None:
@@ -325,7 +360,7 @@ def _write_total_row(ws, row: int, label: str, start: int, end: int) -> None:
     ws[f"A{row}"] = label
     for col, letter in enumerate(["E", "F", "G", "H", "I", "K", "L", "M", "R", "S"], start=1):
         ws[f"{letter}{row}"] = f"=SUM({letter}{start}:{letter}{end})"
-    for col in range(1, 20):
+    for col in range(1, 24):
         cell = ws.cell(row, col)
         cell.border = THIN
         cell.fill = TOTAL_FILL
@@ -339,7 +374,7 @@ def _write_sum_row(ws, row: int, label: str, store_rows: Sequence[int]) -> None:
     for letter in ("E", "F", "G", "H", "I", "K", "L", "M", "R", "S"):
         joined = "+".join(f"{letter}{r}" for r in store_rows)
         ws[f"{letter}{row}"] = "=" + joined
-    for col in range(1, 20):
+    for col in range(1, 24):
         cell = ws.cell(row, col)
         cell.border = THIN
         cell.fill = TOTAL_FILL

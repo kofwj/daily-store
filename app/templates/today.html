@@ -34,7 +34,18 @@
     <div class="muted">今日 {{ k.day_text }}{% if k.progress is not none %} · {{ '%.0f'|format(k.progress) }}%{% endif %}</div>
   </div>
   {% endfor %}
-  {% if forecast %}
+  {% if carry_card and carry_card.mode == 'v5' %}
+  <div class="kpi forecast-kpi {{ 'ok' if carry_card.passed else '' }}">
+    <div class="muted">业务搭载率</div>
+    {% if carry_card.score is not none %}
+    <div class="kpi-num">{{ '%.1f%%'|format(carry_card.rate * 100) }}</div>
+    <div class="muted">五类 {{ carry_card.total }} / 净销 {{ carry_card.denominator }}</div>
+    {% else %}
+    <div class="kpi-num">{{ carry_card.total }} 笔</div>
+    <div class="muted">五类累计 · 分母待导</div>
+    {% endif %}
+  </div>
+  {% elif forecast %}
   <div class="kpi forecast-kpi {{ 'ok' if forecast.passed else 'bad' }}">
     <div class="muted">预计考核 · {{ forecast.scheme }}</div>
     <div class="kpi-num">{{ forecast.money_text }}</div>

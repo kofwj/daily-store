@@ -349,9 +349,28 @@ def register_admin(app) -> None:
     @app.route("/incentive")
     @admin_required
     def incentive_page():
+        from . import db_carry
+
         month, as_of = _incentive_month()
+        month_text = month.strftime("%Y-%m")
         with db.get_db() as conn:
             stores = accessible_stores(conn)
+            carry = db_carry.get_month_carry_view(conn, month_text, uid=g.user["id"])
+            # 若已启用 V5/LEGACY_TAIZHOU 分流，考核页与导出整体排除 v5_scheme='NONE'（圆融、加盟等）
+            has_schemes = any(
+                (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") in ("V5", "LEGACY_TAIZHOU")
+                for s in stores
+            )
+            visible_stores = (
+                [s for s in stores if (s["v5_scheme"] or "NONE") != "NONE"]
+                if (carry["active"] and has_schemes)
+                else stores
+            )
+            legacy_stores = (
+                [s for s in visible_stores if (s["v5_scheme"] or "NONE") == "LEGACY_TAIZHOU"]
+                if (carry["active"] and has_schemes and any((s["v5_scheme"] or "") == "LEGACY_TAIZHOU" for s in visible_stores))
+                else visible_stores
+            )
             rows = []
             totals = {
                 "store_reward": 0,
@@ -362,8 +381,8 @@ def register_admin(app) -> None:
                 "reported": 0,
             }
             rules = incentive_rules(conn)
-            judged_map = store_forecasts(conn, stores, as_of, rules)
-            for store in stores:
+            judged_map = store_forecasts(conn, legacy_stores, as_of, rules)
+            for store in legacy_stores:
                 judged = judged_map[store["id"]]
                 rows.append(judged)
                 totals["store_reward"] += judged["store_reward"]
@@ -373,14 +392,16 @@ def register_admin(app) -> None:
                 totals["passed"] += 1 if judged["passed"] else 0
                 totals["reported"] += 1 if judged.get("reported") else 0
             # 结算底稿预览数据（按区域经理分组）
-            settle_rows = settlement.build_settlement_rows(conn, stores, as_of)
+            settle_rows = settlement.build_settlement_rows(conn, visible_stores, as_of)
             settle_groups = settlement.group_rows(settle_rows)
             invoice_month = settlement.prev_month_start(month)
             return render_template(
                 "incentive.html",
                 month=month,
+                month_text=month_text,
                 as_of=as_of,
                 invoice_month=invoice_month,
+                carry=carry,
                 rows=rows,
                 totals=totals,
                 settle_groups=settle_groups,
@@ -389,11 +410,26 @@ def register_admin(app) -> None:
     @app.route("/incentive.xlsx")
     @admin_required
     def incentive_xlsx():
-        """导出当月运营商结算底稿：系统填 AI/直降/奖惩，开票/房补/垫资/搭载率留空。"""
+        """导出当月运营商结算底稿：系统填 AI/直降/奖惩与 V5 搭载率/得分/来源/状态。"""
+        from . import db_carry
+
         month, as_of = _incentive_month()
+        month_text = month.strftime("%Y-%m")
         with db.get_db() as conn:
             stores = accessible_stores(conn)
-            data = settlement.build_settlement_xlsx(conn, stores, as_of)
+            carry = db_carry.get_month_carry_view(conn, month_text, uid=g.user["id"])
+            has_schemes = any(
+                (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") in ("V5", "LEGACY_TAIZHOU")
+                for s in stores
+            )
+            export_stores = (
+                [s for s in stores if (s["v5_scheme"] or "NONE") != "NONE"]
+                if (carry["active"] and has_schemes)
+                else stores
+            )
+            data = settlement.build_settlement_xlsx(
+                conn, export_stores, as_of, carry_by_store=carry["by_store_id"] if carry["active"] else None
+            )
         filename = f"settlement_{month.strftime('%Y_%m')}.xlsx"
         return xlsx_response(data, filename)
 

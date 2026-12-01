@@ -215,7 +215,10 @@ def register_daily(app) -> None:
                         "progress": (cum_disp / target * 100) if target else None,
                     }
                 )
-            forecast = store_forecast(conn, store, biz_date)
+            from . import db_carry
+
+            carry_card = db_carry.store_today_carry_card(conn, store, biz_date)
+            forecast = None if carry_card is not None else store_forecast(conn, store, biz_date)
             return render_template(
                 "today.html",
                 store=store,
@@ -236,6 +239,7 @@ def register_daily(app) -> None:
                 compact=bool(compact_sections),
                 kpi_cards=kpi_cards,
                 forecast=forecast,
+                carry_card=carry_card,
                 is_admin=g.user["role"] == "admin",
             )
 

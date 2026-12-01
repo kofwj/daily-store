@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% from "_page_head.html" import page_head %}
+{% block title %}导入交易流水 · {{ month }}{% endblock %}
+{% block body %}
+{% call page_head(
+    '导入交易流水（手机净销量）',
+    '只取 品类=手机 且 单据类型∈{零售单, 零售退货}；按文件指纹判重，多文件自动累加。'
+) %}
+  <form method="get" class="page-filters">
+    <label class="filter">
+      <span>目标月份</span>
+      <input type="month" name="month" value="{{ month }}" onchange="this.form.submit()">
+    </label>
+    <a class="btn ghost" href="{{ url_for('incentive_page', month=month) }}">返回月度考核</a>
+  </form>
+{% endcall %}
+
+<div class="card">
+  <h2>上传交易流水 xlsx（{{ month }}）</h2>
+  {% if locked %}
+  <div class="flash warn">本月已锁定，禁止导入或删除批次；如需调整请先在月度考核页解锁。</div>
+  {% else %}
+  <form method="post" enctype="multipart/form-data" class="toolbar">
+    <input type="hidden" name="month" value="{{ month }}">
+    <input type="file" name="files" accept=".xlsx" multiple required>
+    <label class="check"><input type="checkbox" name="force" value="1"> 覆盖同月已有同文件批次</label>
+    <button type="submit">上传并汇总</button>
+  </form>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>本月各店手机净销量汇总（{{ sales_rows|length }} 店）</h2>
+  {% if sales_rows %}
+  <div class="table-scroll" role="region" aria-label="各店手机净销量汇总">
+    <table class="data incentive-table">
+      <thead>
+        <tr>
+          <th>门店</th>
+          <th>方案</th>
+          <th>零售单</th>
+          <th>退货</th>
+          <th>净销量</th>
+          <th>覆盖天数</th>
+          <th>批次数</th>
+          <th>更新时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in sales_rows %}
+        <tr>
+          <td>{{ s.short_name or s.name }}<div class="muted">{{ s.name }}</div></td>
+          <td>{{ s.v5_scheme }}</td>
+          <td>{{ s.sales_count }}</td>
+          <td>{{ s.refund_count }}</td>
+          <td><strong>{{ s.net_count }}</strong></td>
+          <td>{{ s.days_covered }}</td>
+          <td>{{ s.rows_batches }}</td>
+          <td class="muted">{{ (s.updated_at or '')[:16] }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">本月尚未导入交易流水。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>导入批次记录（{{ batches|length }}）</h2>
+  {% if batches %}
+  <div class="table-scroll" role="region" aria-label="交易流水导入批次记录">
+    <table class="data incentive-table">
+      <thead>
+        <tr>
+          <th>批次</th>
+          <th>文件</th>
+          <th>类型</th>
+          <th>读/用/跳</th>
+          <th>匹配/未建档</th>
+          <th>导入人/时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in batches %}
+        <tr>
+          <td>#{{ b.id }}</td>
+          <td>
+            {{ b.filename }}
+            {% if b.unmatched %}
+            <div class="muted">
+              未建档：{% for u in b.unmatched[:5] %}{{ u.name }}({{ u.qty }}){% if not loop.last %}、{% endif %}{% endfor %}{% if b.unmatched|length > 5 %} 等{{ b.unmatched|length }}家{% endif %}
+              · <a href="{{ url_for('incentive_sales_unmatched_csv', batch_id=b.id) }}">导出 CSV</a>
+            </div>
+            {% endif %}
+          </td>
+          <td>{{ b.kind }}</td>
+          <td>{{ b.rows_read }} / {{ b.rows_used }} / {{ b.rows_skipped }}</td>
+          <td>{{ b.stores_matched }} / {{ b.stores_unmatched }}</td>
+          <td class="muted">{{ b.importer_name or 'CLI' }} · {{ (b.imported_at or '')[:16] }}</td>
+          <td>
+            {% if not locked %}
+            <form method="post" action="{{ url_for('incentive_sales_delete') }}" onsubmit="return confirm('确认删除批次 #{{ b.id }}？删除后将重算受影响门店的分母与得分。')">
+              <input type="hidden" name="month" value="{{ month }}">
+              <input type="hidden" name="batch_id" value="{{ b.id }}">
+              <button type="submit" class="ghost">删除</button>
+            </form>
+            {% else %}
+            <span class="muted">已锁</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无导入批次。</p>
+  {% endif %}
+</div>
+{% endblock %}

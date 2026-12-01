@@ -36,6 +36,7 @@ from .helpers import (
 from .views_admin import register_admin
 from .views_advance import register_advance
 from .views_auth import register_auth
+from .views_carry import register_carry
 from .views_compare import register_compare
 from .views_daily import register_daily
 from .views_imei import register_imei
@@ -158,6 +159,7 @@ def create_app(*, testing: bool = False) -> Flask:
     register_report(app)
     register_compare(app)
     register_admin(app)
+    register_carry(app)
     register_settings(app)
     register_errors(app)
     return app

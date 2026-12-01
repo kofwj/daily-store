@@ -2258,3 +2258,30 @@ table.report-grid tr.act-pending td.num { color: var(--muted); }
 }
 .pending-phone input::placeholder { color: var(--err); opacity: .75; }
 table.data .phone-src { font-size: 11px; margin-top: 2px; }
+
+/* ===== V5 搭载率考核 ===== */
+table.v5-carry-table { min-width: 960px; }
+table.v5-carry-table th { white-space: nowrap; }
+.status.carry-no_denominator { background: var(--err-bg); color: var(--err); }
+.status.carry-zero_denominator { background: var(--accent-soft); color: var(--muted); }
+.status.carry-draft { background: var(--warn-bg); color: var(--warn); }
+.status.carry-confirmed { background: var(--ok-bg); color: var(--ok); }
+.status.carry-locked { background: var(--ink); color: #fff; }
+.v5-ops { white-space: nowrap; text-align: left !important; }
+.v5-inline-details { display: inline-block; position: relative; margin-right: 6px; }
+.v5-inline-details summary { cursor: pointer; font-size: 12px; color: var(--info); list-style: none; }
+.v5-inline-details summary::-webkit-details-marker { display: none; }
+.v5-pop-box {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  text-align: left;
+  white-space: normal;
+  min-width: 220px;
+}
+.v5-pop-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+.v5-pop-form input { font-size: 12px; padding: 4px 6px; }
+.v5-pop-form button { font-size: 12px; padding: 4px 10px; height: 28px; }
