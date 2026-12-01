@@ -19,6 +19,11 @@ REQUIRED_TABLES = ("stores", "users", "metrics", "daily_reports", "daily_facts",
 # 直接恢复不了；而那些备份里本来也没有声明，不存在丢数据的可能。
 OPTIONAL_TABLES = {
     "imei_decl": {"id", "imei", "store_id", "biz_date", "rebate_cents", "state"},
+    "store_carry_import": {"id", "month", "sha256", "imported_at"},
+    "store_carry_rows": {"id", "month", "batch_id", "store_id", "sales_count"},
+    "store_month_phone_sales": {"month", "store_id", "net_count"},
+    "store_month_carry": {"month", "store_id", "score", "state"},
+    "store_carry_audit": {"id", "month", "action", "created_at"},
 }
 MAX_RESTORE_BYTES = 32 * 1024 * 1024
 FINGERPRINT_NAME = ".last_offsite_fp"

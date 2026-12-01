@@ -13,6 +13,7 @@ data/backups/
 data/tmp/
 data/uploads/
 app/stores_seed_local.py
+app/stores_v5_seed.py
 .DS_Store
 .env
 scripts/backup.env

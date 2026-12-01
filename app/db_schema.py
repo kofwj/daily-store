@@ -214,6 +214,7 @@ MIGRATIONS: List[Tuple[int, str, str]] = [
     # 同号不同名不会同时生效（schema_migrations 按版本号判重，先跑的那个会把后一个顶掉），
     # 迁到 21 两边都安全。migrate() 只按版本号判重，不要求连号。
     (21, "retire_id_check_metric", "_retire_id_check_metric"),
+    (22, "v5_carry_score", "_v5_carry_score"),
 ]
 
 def init_db() -> None:
@@ -290,6 +291,7 @@ def migrate() -> None:
             "_sesame_frozen_to_cents": _sesame_frozen_to_cents,
             "_oct_coin_cut_rework": _oct_coin_cut_rework,
             "_retire_id_check_metric": _retire_id_check_metric,
+            "_v5_carry_score": _v5_carry_score,
         }
         for version, name, fn_name in sorted(MIGRATIONS):
             if version in applied:
@@ -331,6 +333,10 @@ _STORE_EXTRA_COLUMNS = {
     "lease_area": "ALTER TABLE stores ADD COLUMN lease_area TEXT NOT NULL DEFAULT ''",
     "lease_address": "ALTER TABLE stores ADD COLUMN lease_address TEXT NOT NULL DEFAULT ''",
     "lease_period": "ALTER TABLE stores ADD COLUMN lease_period TEXT NOT NULL DEFAULT ''",
+    "v5_scheme": "ALTER TABLE stores ADD COLUMN v5_scheme TEXT NOT NULL DEFAULT 'NONE'",
+    "v5_category": "ALTER TABLE stores ADD COLUMN v5_category TEXT NOT NULL DEFAULT ''",
+    "v5_from_month": "ALTER TABLE stores ADD COLUMN v5_from_month TEXT NOT NULL DEFAULT ''",
+    "affiliated_to": "ALTER TABLE stores ADD COLUMN affiliated_to TEXT NOT NULL DEFAULT ''",
 }
 
 _USER_EXTRA_COLUMNS = {
@@ -1053,3 +1059,165 @@ def _seed_store_fillers(conn: sqlite3.Connection) -> None:
                 "INSERT OR IGNORE INTO user_stores(user_id, store_id) VALUES (?, ?)",
                 (user_id, store_id),
             )
+
+
+def _ensure_carry_tables(conn: sqlite3.Connection) -> None:
+    """V5 搭载率考核 5 张表及索引（幂等建表）。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS store_carry_import (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'TRANSACTION',
+            filename TEXT NOT NULL DEFAULT '',
+            sha256 TEXT NOT NULL DEFAULT '',
+            rows_read INTEGER NOT NULL DEFAULT 0,
+            rows_used INTEGER NOT NULL DEFAULT 0,
+            rows_skipped INTEGER NOT NULL DEFAULT 0,
+            stores_matched INTEGER NOT NULL DEFAULT 0,
+            stores_unmatched INTEGER NOT NULL DEFAULT 0,
+            unmatch_json TEXT NOT NULL DEFAULT '',
+            imported_by INTEGER REFERENCES users(id),
+            imported_at TEXT NOT NULL,
+            UNIQUE(month, sha256)
+        );
+        CREATE TABLE IF NOT EXISTS store_carry_rows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month TEXT NOT NULL,
+            batch_id INTEGER NOT NULL REFERENCES store_carry_import(id),
+            store_id INTEGER NOT NULL REFERENCES stores(id),
+            sales_count INTEGER NOT NULL DEFAULT 0,
+            refund_count INTEGER NOT NULL DEFAULT 0,
+            days_json TEXT NOT NULL DEFAULT '',
+            orders_json TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_carry_rows_batch ON store_carry_rows(month, store_id);
+        CREATE TABLE IF NOT EXISTS store_month_phone_sales (
+            month TEXT NOT NULL,
+            store_id INTEGER NOT NULL REFERENCES stores(id),
+            sales_count INTEGER NOT NULL DEFAULT 0,
+            refund_count INTEGER NOT NULL DEFAULT 0,
+            net_count INTEGER NOT NULL DEFAULT 0,
+            days_covered INTEGER NOT NULL DEFAULT 0,
+            rows_batches INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (month, store_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_carry_phone_month ON store_month_phone_sales(month);
+        CREATE TABLE IF NOT EXISTS store_month_carry (
+            month TEXT NOT NULL,
+            store_id INTEGER NOT NULL REFERENCES stores(id),
+            n_ai INTEGER NOT NULL DEFAULT 0,
+            n_cut INTEGER NOT NULL DEFAULT 0,
+            n_rebate INTEGER NOT NULL DEFAULT 0,
+            n_gift2g INTEGER NOT NULL DEFAULT 0,
+            n_welcome INTEGER NOT NULL DEFAULT 0,
+            n_other INTEGER NOT NULL DEFAULT 0,
+            numerator_count INTEGER NOT NULL DEFAULT 0,
+            denominator_count INTEGER,
+            carry_rate REAL,
+            score REAL,
+            state TEXT NOT NULL DEFAULT 'DRAFT',
+            scheme_snap TEXT NOT NULL DEFAULT '',
+            category_snap TEXT NOT NULL DEFAULT '',
+            numerator_codes_snap TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'DAILY',
+            override_remark TEXT NOT NULL DEFAULT '',
+            confirmed_by INTEGER REFERENCES users(id),
+            confirmed_at TEXT NOT NULL DEFAULT '',
+            locked_by INTEGER REFERENCES users(id),
+            locked_at TEXT NOT NULL DEFAULT '',
+            updated_by INTEGER REFERENCES users(id),
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (month, store_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_carry_month ON store_month_carry(month, store_id);
+        CREATE TABLE IF NOT EXISTS store_carry_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month TEXT NOT NULL,
+            store_id INTEGER NOT NULL REFERENCES stores(id),
+            action TEXT NOT NULL,
+            before_json TEXT NOT NULL DEFAULT '',
+            after_json TEXT NOT NULL DEFAULT '',
+            user_id INTEGER REFERENCES users(id),
+            created_at TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+
+
+def _v5_carry_score(conn: sqlite3.Connection) -> None:
+    """迁移 22：V5 搭载率考核表 + stores 补列 + 按 code 回填 + 补建中南大有镜。"""
+    import logging
+
+    log = logging.getLogger(__name__)
+    _ensure_store_columns(conn)
+    _ensure_carry_tables(conn)
+    _ensure_app_meta(conn)
+    conn.execute("INSERT OR IGNORE INTO app_meta(key, value) VALUES('v5_score_from', '2026-11')")
+    conn.execute("INSERT OR IGNORE INTO app_meta(key, value) VALUES('v5_transition_until', '2026-12')")
+
+    if os.environ.get("STORE_DAILY_SAMPLE_SEED") == "1":
+        return
+
+    try:
+        from .stores_v5_seed import LEGACY_TAIZHOU_CODES, V5_FROM_MONTH, V5_STORES
+    except ImportError:
+        log.warning("V5 名单未配置（缺少 app/stores_v5_seed.py），跳过 v5_scheme 回填")
+        return
+
+    for item in V5_STORES:
+        code = item["code"]
+        row = conn.execute("SELECT id FROM stores WHERE code=?", (code,)).fetchone()
+        if row is None:
+            if item.get("create_if_missing"):
+                conn.execute(
+                    """
+                    INSERT INTO stores(
+                        code, name, short_name, region_group, city,
+                        active, created_at, v5_scheme, v5_category, v5_from_month, affiliated_to
+                    ) VALUES (?, ?, ?, '通泰', ?, 1, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        code,
+                        item["full_name"],
+                        item["short_name"],
+                        item.get("city") or "南通市",
+                        _now(),
+                        item["scheme"],
+                        item["category"],
+                        V5_FROM_MONTH,
+                        item.get("affiliated_to_code") or "",
+                    ),
+                )
+                # 让所有 admin 账号也能看到新补建的挂靠小店
+                new_sid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+                for admin in conn.execute("SELECT id FROM users WHERE role='admin'"):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO user_stores(user_id, store_id) VALUES (?, ?)",
+                        (admin["id"], new_sid),
+                    )
+            else:
+                log.warning("V5 名单中的门店 code=%s 在库中不存在，已跳过", code)
+            continue
+        conn.execute(
+            """
+            UPDATE stores
+            SET v5_scheme=?, v5_category=?, v5_from_month=?, affiliated_to=?
+            WHERE code=?
+            """,
+            (
+                item["scheme"],
+                item["category"],
+                V5_FROM_MONTH,
+                item.get("affiliated_to_code") or "",
+                code,
+            ),
+        )
+
+    for code in LEGACY_TAIZHOU_CODES:
+        conn.execute(
+            "UPDATE stores SET v5_scheme='LEGACY_TAIZHOU' WHERE code=? AND v5_scheme='NONE'",
+            (code,),
+        )

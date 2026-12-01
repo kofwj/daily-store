@@ -135,6 +135,8 @@ RSYNC=(
   --exclude 'data/uploads/'
   --exclude 'app/stores_seed_local.py'
   --filter 'P app/stores_seed_local.py'
+  --exclude 'app/stores_v5_seed.py'
+  --filter 'P app/stores_v5_seed.py'
 )
 
 SYNC_SOURCES=(./app ./caddy ./scripts ./tests \
