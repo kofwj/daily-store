@@ -291,14 +291,16 @@ def test_pending_page_admin_only_and_confirm(client, filler_client):
     _login(client, "alpha", "123456")
     assert filler_client.get("/advance/pending").status_code == 302
     _login(client, "admin", "123456")
-    resp = client.get("/advance/pending")
+    resp = client.get("/advance/pending?month=2026-11")
     assert resp.status_code == 200
     assert "让利垫资待核".encode() in resp.data
     assert imei.encode() in resp.data
     with db.get_db() as conn:
         decl_id = conn.execute("SELECT id FROM imei_decl WHERE state=?", (db_decl.DECL_PENDING,)).fetchone()["id"]
     resp = client.post(
-        "/advance/pending", data={"action": "confirm", "decl_id": [str(decl_id)]}, follow_redirects=True
+        "/advance/pending",
+        data={"month": "2026-11", "action": "confirm", "decl_id": [str(decl_id)]},
+        follow_redirects=True,
     )
     assert "已确认 1 笔".encode() in resp.data
     with db.get_db() as conn:
@@ -1083,7 +1085,7 @@ def test_pending_page_renders_inline_phone_input(client):
         _deal(conn, store_id=sid, imei=imei, phone="")
         decl_id = int(db_decl.pending_rows(conn)[0]["id"])
     _login(client, "admin", "123456")
-    html = client.get("/advance/pending").get_data(as_text=True)
+    html = client.get("/advance/pending?month=2026-11").get_data(as_text=True)
     assert f'name="phone_{decl_id}"' in html
     assert f'value="phone:{decl_id}"' in html
 
@@ -1170,12 +1172,12 @@ def test_pending_page_flags_missing_phone_and_takes_inline_fix(client):
         _deal(conn, store_id=sid, imei=imei, phone="")
         decl_id = int(db_decl.pending_rows(conn)[0]["id"])
     _login(client, "admin", "123456")
-    html = client.get("/advance/pending").get_data(as_text=True)
+    html = client.get("/advance/pending?month=2026-11").get_data(as_text=True)
     assert "还没有客户号码" in html
     assert '<div class="muted phone-src warn">缺号码</div>' in html
     after = client.post(
         "/advance/pending",
-        data={"action": f"phone:{decl_id}", f"phone_{decl_id}": "15500000124"},
+        data={"month": "2026-11", "action": f"phone:{decl_id}", f"phone_{decl_id}": "15500000124"},
         follow_redirects=True,
     ).get_data(as_text=True)
     assert "号码已保存" in after
