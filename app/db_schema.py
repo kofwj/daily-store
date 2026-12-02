@@ -240,6 +240,8 @@ def init_db() -> None:
         _ensure_imei(conn)
         # AI 可办理机型白名单（V5 提成跳档分母口径）：幂等建表 + 首次灌政策机型库
         _ensure_ai_model_table(conn)
+        # V5 后加的列（迁移 22 跑过的库不会重跑，补列必须走每次启动都执行的路径）
+        _ensure_eligible_column(conn)
         # 种子（建表/加列/回填默认）每次幂等执行即可；真正“动数据”的迁移走 migrate() 一次
         # seed 是"先 SELECT 再 INSERT"，多 worker 同时启动会撞 UNIQUE；和 migrate() 一样先抢写锁
         conn.commit()
@@ -1148,7 +1150,16 @@ def _ensure_carry_tables(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    # 老库补列：eligible_count（可办理机型净销量）是后加的
+
+
+def _ensure_eligible_column(conn: sqlite3.Connection) -> None:
+    """补 `eligible_count`（可办理机型净销量）。
+
+    必须挂在 init_db 的每次启动路径上：迁移 22 早就跑过，老库不会重跑，
+    只把补列写进 `_ensure_carry_tables` 的话生产上永远加不上这一列。
+    先确保建表——全新库此时 `store_month_phone_sales` 还不存在。
+    """
+    _ensure_carry_tables(conn)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(store_month_phone_sales)")}
     _apply_new_columns(
         conn,
@@ -1156,6 +1167,7 @@ def _ensure_carry_tables(conn: sqlite3.Connection) -> None:
                            "ADD COLUMN eligible_count INTEGER NOT NULL DEFAULT 0"},
         cols,
     )
+
 
 def _ensure_ai_model_table(conn: sqlite3.Connection) -> None:
     """AI 可办理机型白名单（幂等建表）。
