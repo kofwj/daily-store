@@ -216,11 +216,13 @@
           <th class="num">AI目标</th>
           <th class="num">金币直降</th>
           <th class="num">AI</th>
-          <th class="num">考核奖惩</th>
+          <th class="num">考核奖惩 / 提成档</th>
           <th class="num">开票</th>
           <th class="num">房补</th>
           <th class="num">垫资</th>
           <th class="num">搭载率</th>
+          <th class="num">可办理机型销量</th>
+          <th class="num">AI 提成档</th>
           <th></th>
         </tr>
       </thead>
@@ -238,11 +240,24 @@
           <td class="num">{{ r.ai_target }}</td>
           <td class="num">{{ r.new_cut }}</td>
           <td class="num">{{ r.ai }}</td>
-          <td class="num {{ 'pos' if r.reported and r.net > 0 else ('neg' if r.reported and r.net < 0 else '') }}">{% if r.reported %}{{ r.net }}{% else %}—{% endif %}</td>
+          <td class="num">
+            {% if r.is_v5 %}
+            <span class="muted" title="V5 已取代旧奖罚口径，旧金额不再采信">按 V5 计</span>
+            {% else %}
+            <span class="{{ 'pos' if r.reported and r.net > 0 else ('neg' if r.reported and r.net < 0 else '') }}">{% if r.reported %}{{ r.net }}{% else %}—{% endif %}</span>
+            {% endif %}
+          </td>
           <td class="num fill">{% if r.invoice_total %}{{ '%.2f'|format(r.invoice_total) }}{% endif %}</td>
           <td class="num fill">{% if r.housing %}{{ '%.2f'|format(r.housing) }}{% endif %}</td>
           <td class="num fill">{% if r.advance %}{{ '%.2f'|format(r.advance) }}{% endif %}</td>
           <td class="num fill">{% if cv and cv.rate is not none %}{{ '%.1f%%'|format(cv.rate * 100) }}{% endif %}</td>
+          <td class="num">{% if r.is_v5 and r.carry and r.carry.eligible_denominator is not none %}{{ r.carry.eligible_denominator }}{% elif r.is_v5 %}—{% endif %}</td>
+          <td class="num">
+            {% if not r.is_v5 %}—
+            {% elif r.carry and r.carry.ai_attach_state == 'NO_ELIGIBLE' %}<span class="muted">无 AI 机型成交</span>
+            {% elif r.carry %}<span class="muted">{{ r.carry.ai_tier_label }}</span>
+            {% else %}<span class="muted">待结算单</span>{% endif %}
+          </td>
           <td><a href="{{ url_for('invoice_page', month=invoice_month.strftime('%Y-%m'), store_id=r.store.id) }}">开票</a></td>
         </tr>
         {% endfor %}

@@ -450,3 +450,43 @@ def test_no_import_keeps_no_denominator(tmp_db):
         assert row_b["source_summary"] == "未导入"
         with pytest.raises(ValueError, match="分母未导入"):
             db_carry.confirm_month(conn, "2026-11")
+
+
+def test_ai_attach_block_tiers(tmp_db):
+    """V5 §2.1 提成跳档判定：只出档位不出金额；没导流水 / 没 AI 机型成交要分开报。"""
+    with db.get_db() as conn:
+        a, _ = _enable_sample_v5(conn)
+        # 1. 本月没导流水 → NO_IMPORT，分母不下结论
+        blk = db_carry.ai_attach_block(0, 0, False)
+        assert blk["ai_attach_state"] == "NO_IMPORT"
+        assert blk["eligible_denominator"] is None
+        assert blk["ai_tier_label"] == "未导入流水"
+
+        # 2. 导了流水但这店没卖 AI 机型 → NO_ELIGIBLE，不能算成 0% 基准价
+        blk = db_carry.ai_attach_block(0, 0, True)
+        assert blk["ai_attach_state"] == "NO_ELIGIBLE"
+        assert blk["eligible_denominator"] == 0
+        assert blk["ai_tier_label"] == "无 AI 机型成交"
+
+        # 3. 有分母：≥40% 跳档、<40% 基准价
+        blk = db_carry.ai_attach_block(10, 5, True)
+        assert blk["ai_tier"] == "jump" and blk["ai_attach_state"] == "READY"
+        assert abs(blk["ai_attach_rate"] - 0.5) < 1e-9
+        blk = db_carry.ai_attach_block(10, 3, True)
+        assert blk["ai_tier"] == "base"
+        assert "基准价" in blk["ai_tier_label"]
+
+
+def test_model_ok_uses_sales_day_not_today(tmp_db):
+    """机型有效期按「销售日」判：11-14 之前卖的老机型不能算进可办理机型销量。"""
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM ai_model_whitelist").fetchone()["n"] > 0
+        # S60 的有效期到 2026-11-14（之后退市），X500 从 11-14 起才有效
+        assert db_carry.model_ok(conn, "X500", "2026-12-01") is True
+        assert db_carry.model_ok(conn, "X500", "2026-11-01") is False
+        assert db_carry.model_ok(conn, "S60", "2026-11-01") is True
+        assert db_carry.model_ok(conn, "S60", "2026-12-01") is False
+        # 不在白名单的机型一律不计
+        assert db_carry.model_ok(conn, "iQOO 16", "2026-12-01") is False
+        # 老数据没有完成日期：只判白名单，宁可算进分母也不悄悄漏
+        assert db_carry.model_ok(conn, "X500", "") is True

@@ -238,6 +238,8 @@ def init_db() -> None:
         from .db_imei import ensure as _ensure_imei
 
         _ensure_imei(conn)
+        # AI 可办理机型白名单（V5 提成跳档分母口径）：幂等建表 + 首次灌政策机型库
+        _ensure_ai_model_table(conn)
         # 种子（建表/加列/回填默认）每次幂等执行即可；真正“动数据”的迁移走 migrate() 一次
         # seed 是"先 SELECT 再 INSERT"，多 worker 同时启动会撞 UNIQUE；和 migrate() 一样先抢写锁
         conn.commit()
@@ -1098,6 +1100,7 @@ def _ensure_carry_tables(conn: sqlite3.Connection) -> None:
             sales_count INTEGER NOT NULL DEFAULT 0,
             refund_count INTEGER NOT NULL DEFAULT 0,
             net_count INTEGER NOT NULL DEFAULT 0,
+            eligible_count INTEGER NOT NULL DEFAULT 0,
             days_covered INTEGER NOT NULL DEFAULT 0,
             rows_batches INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT '',
@@ -1145,6 +1148,73 @@ def _ensure_carry_tables(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # 老库补列：eligible_count（可办理机型净销量）是后加的
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(store_month_phone_sales)")}
+    _apply_new_columns(
+        conn,
+        {"eligible_count": "ALTER TABLE store_month_phone_sales "
+                           "ADD COLUMN eligible_count INTEGER NOT NULL DEFAULT 0"},
+        cols,
+    )
+
+def _ensure_ai_model_table(conn: sqlite3.Connection) -> None:
+    """AI 可办理机型白名单（幂等建表）。
+
+    V5 提成跳档的分母是「可办理机型净销量」：只有机型在 AI 白名单、且销售日
+    落在机型有效期内，这台手机才计入分母。白名单属于政策口径，不写死在代码里，
+    放库中由管理员维护（`valid_from/valid_until` 为空 = 不限）。
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ai_model_whitelist (
+            series TEXT PRIMARY KEY,
+            family TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            valid_from TEXT NOT NULL DEFAULT '',
+            valid_until TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    _seed_ai_models(conn)
+
+
+def _seed_ai_models(conn: sqlite3.Connection) -> None:
+    """首次建表灌入 11-14 版政策机型库（只灌一次，之后以库中维护为准）。
+
+    数据来源：`tools/config/ai_model_whitelist_v20251114.json`（政策《AI机型库清单（11月14日）》），
+    这里只搬 active 的系列与有效期，不含任何金额。
+    """
+    if conn.execute("SELECT COUNT(*) FROM ai_model_whitelist").fetchone()[0]:
+        return
+    seed = [
+        # (series, family, valid_from, valid_until)
+        ("S60", "S60标准版", "", "2026-11-14"),
+        ("S60t", "S60标准版", "2026-11-14", ""),
+        ("S60 元气版", "S60标准版", "", ""),
+        ("X300 E", "X300", "", "2026-11-14"),
+        ("X500", "X500", "2026-11-14", ""),
+        ("X500 Pro Max", "X500", "2026-11-14", ""),
+        ("X500 Pro Max 卫星通信版", "X500", "2026-11-14", ""),
+        ("Y500s AI版", "Y500s AI", "", ""),
+        ("Y60i AI版", "Y60 AI", "", ""),
+        ("Y600i AI版", "Y600i AI", "", ""),
+        ("Y600 Pro AI版", "Y600 AI", "", ""),
+        ("Y60 AI版", "Y60 AI", "", ""),
+        ("Y60s AI版", "Y60 AI", "", ""),
+        ("Y600 AI版", "Y600 AI", "", ""),
+        ("Y600s Pro AI版", "Y600 AI", "", ""),
+    ]
+    now = _now()
+    for series, family, vfrom, vuntil in seed:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO ai_model_whitelist
+                (series, family, status, valid_from, valid_until, updated_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+            """,
+            (series, family, vfrom, vuntil, now),
+        )
 
 
 def _v5_carry_score(conn: sqlite3.Connection) -> None:

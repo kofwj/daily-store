@@ -4,9 +4,10 @@
 开票取上月酬金申请（8 月考核对 7 月开票）；垫资、AI、奖惩用本月。
 公式按已确认口径：
 - 实际酬金 = 上月开票 + 房补 − 本月垫资
-- 酬金得分 = 实际 / 目标，封顶 100
+   ↑ 这里的「提成」是酬金档超额提取，与 V5 单笔业务提成（档5/档6 等）不是一回事
 - A 类提成按 4000 档 30/35/40%；B 类按 1000 档同样比例
-- 考核奖惩用系统规则（正数奖、负数罚）
+- 考核奖惩：V5 门店已废止旧奖罚金额，改看搭载率得分 + AI 提成档（V5 §2.1）；
+  泰州 LEGACY_TAIZHOU 等其余门店仍用系统规则（正数奖、负数罚）
 - 搭载率目标默认 15%，实际搭载率空着等你另填
 """
 
@@ -98,6 +99,13 @@ def build_settlement_rows(conn, stores: Iterable[Any], as_of: date) -> List[Dict
     advances = db.advance_month_totals(conn, store_ids, as_of)
     invoice_month = prev_month_start(as_of)
     invoices = db.list_invoice_months(conn, store_ids, invoice_month.strftime("%Y-%m"))
+    # V5 门店（v5_scheme='V5'）的旧奖罚金额已废止，底稿改看 V5 口径：
+    # 搭载率得分 + 可办理机型净销量 + AI 提成档位（金额等结算单核台数）。
+    from . import db_carry
+
+    carry_view = db_carry.get_month_carry_view(
+        conn, as_of.strftime("%Y-%m"), auto_build=False
+    )
     judged_map = store_forecasts(conn, stores, as_of, rules)
     out = []
     for store in stores:
@@ -105,9 +113,18 @@ def build_settlement_rows(conn, stores: Iterable[Any], as_of: date) -> List[Dict
         grade = grade_of(store)
         adv = advances.get(store["id"], {"total": 0.0})
         inv = invoices.get(int(store["id"])) or {}
+        # V5 门店：旧奖罚金额不再采信（V5 已取代奖罚口径），改出 V5 值与提成档位。
+        # 其它口径（泰州 LEGACY_TAIZHOU / 未启用 V5 的月份）仍保留旧 net，不动历史。
+        is_v5 = ((store["v5_scheme"] if "v5_scheme" in store.keys() else "") or "") == "V5"
+        cv = carry_view["by_store_id"].get(int(store["id"])) if is_v5 else None
+        legacy_net = judged["net"]
         out.append(
             {
                 "store": store,
+                "is_v5": is_v5,
+                "carry": cv,
+                "legacy_net": legacy_net,
+                "legacy_label": judged["label"],
                 "grade": grade,
                 "commission_target": commission_target(grade),
                 "ai_target": ai_target_of(store) or (10 if grade == "A" else 2),
@@ -267,7 +284,11 @@ def build_settlement_xlsx(
         ("A 类酬金目标", "4000；提成：未达 0，100%-120% 超额×30%，121%-150%×35%，150%以上×40%"),
         ("B 类酬金目标", "1000；提成档位同比（1200 / 1500）"),
         ("重点业务得分", "按本月 AI 台数分档（A：10/8/5/3/1；B：4/2/1）"),
-        ("考核奖惩", "用系统月度考核规则（有顾问看合计，无顾问看双破 0），正数奖、负数罚"),
+        ("考核奖惩", "V5 门店（v5_scheme=V5）不再用旧奖罚金额：改看搭载率得分与 AI 提成档。"
+                     "泰州 LEGACY_TAIZHOU 等其余门店仍用系统月度考核规则（有顾问看合计，无顾问看双破 0），正数奖、负数罚"),
+        ("V5 可办理机型销量", "品类手机、机型在 AI 白名单、且销售日落在机型有效期内，零售 +1 / 退货 −1"),
+        ("V5 AI 提成档", "分子须结算单核定档5+档6 台数才判；≥40% 跳档（100/90 元每台），未达基准价（60/50）。"
+                       "门店自报 AI 台数不得代入——与结算单口径不同"),
         ("垫资", "来自垫资台账本月合计；没有流水则留空，仍可手改"),
         ("开票", "取上月酬金开票申请的服务费+手续费。8 月考核对 7 月开票"),
         ("黄色格子", "开票/房补来自上月开票申请；没填仍可手改。实际搭载率另填；垫资有流水则系统回填"),

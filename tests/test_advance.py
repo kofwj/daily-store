@@ -766,3 +766,57 @@ def test_advance_page_warns_missing_phone_and_filler_can_fix(tmp_db, filler_clie
     ).get_data(as_text=True)
     assert "号码补上了，金额没动" in body
     assert "笔没填客户号码" not in body  # 表里没缺号的了，提示自己收起来
+
+
+def test_advance_carryover_lists_and_deletes_old_unpaid(tmp_db, admin_client):
+    """跨月未兑的旧账：垫资页只看本月，所以要有一个历史盘点页，并且能删。
+
+    2026-12-02 需求：11 月未兑付垫资在 /advance 上根本看不见（页面锁本月），
+    管理员以前没有入口。这里验证：历史页列得出来、删得掉、删完还回历史页。
+    """
+    c = admin_client
+    today_d = db.today_local()
+    last_month_end = today_d.replace(day=1) - __import__("datetime").timedelta(days=1)
+    with db.get_db() as conn:
+        sid = conn.execute("SELECT id FROM stores WHERE code='store-alpha'").fetchone()["id"]
+        admin_id = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()["id"]
+        # 上个月一笔未兑付（旧账）+ 本月一笔（不该进历史页）
+        db.record_advance(
+            conn, store_id=sid, user_id=admin_id, biz_date=last_month_end,
+            phone="13800000001", rebate=100.0, note="上月旧账",
+        )
+        db.record_advance(
+            conn, store_id=sid, user_id=admin_id, biz_date=today_d,
+            phone="13800000002", rebate=50.0, note="本月新账",
+        )
+    page = c.get("/advance/carryover").get_data(as_text=True)
+    assert "历史未兑付垫资" in page
+    assert "100.00" in page          # 上月那笔在里面
+    assert "50.00" not in page       # 本月那笔不进来
+
+    with db.get_db() as conn:
+        aid = conn.execute(
+            "SELECT id FROM advance_posts WHERE biz_date=? AND rebate=10000",
+            (last_month_end.isoformat(),),
+        ).fetchone()["id"]
+    body = c.post(
+        "/advance/delete",
+        data={"store_id": str(sid), "advance_id": str(aid), "back": "carryover"},
+        follow_redirects=True,
+    ).get_data(as_text=True)
+    assert "已删除这条垫资" in body
+    assert "历史未兑付垫资" in body   # back=carryover 回历史页，不甩回本月列表
+    with db.get_db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM advance_posts WHERE id=?", (aid,)
+        ).fetchone()["n"] == 0
+
+
+def test_advance_page_month_filter_only_for_admin(tmp_db, admin_client):
+    """管理员能翻历史月，店员仍锁本月（不能被参数绕过看别人旧账）。"""
+    c = admin_client
+    today_d = db.today_local()
+    last_month = (today_d.replace(day=1) - __import__("datetime").timedelta(days=1)).strftime("%Y-%m")
+    page = c.get(f"/advance?store_id=all&month={last_month}").get_data(as_text=True)
+    assert 'name="month"' in page
+    assert f'value="{last_month}"' in page

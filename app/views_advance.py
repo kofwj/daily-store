@@ -69,8 +69,10 @@ def _sum_totals(maps):
     return out
 
 
-def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *, all_stores=False):
-    month = today_d.replace(day=1)
+def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *, all_stores=False, month=None):
+    # 月份可切（2026-12-02 用户拍板）：默认本月；管理员可翻到任意历史月，
+    # 这样跨月未兑的旧账能在同一页看见、能删。门店账号仍锁本月。
+    month = (month or today_d).replace(day=1)
     month_end = _month_end(month)
     scope = request_scope(stores)
     scoped_ids = None if (not all_stores or not scope["active"]) else scope["ids"]
@@ -81,7 +83,7 @@ def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *, 
             conn, store_id=store["id"], start=month, end=month_end,
             limit=100000, offset=0,
         )
-        totals = db.advance_month_totals(conn, [store["id"]], today_d).get(
+        totals = db.advance_month_totals(conn, [store["id"]], month).get(
             store["id"], {"broadband": 0, "rebate": 0, "other": 0, "sesame": 0, "total": 0}
         )
     else:
@@ -90,7 +92,7 @@ def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *, 
             allow = set(scoped_ids)
             rows = [r for r in rows if int(r["store_id"]) in allow]
         kpi_ids = scope["ids"] if scope["active"] else [s["id"] for s in stores]
-        totals = _sum_totals(db.advance_month_totals(conn, kpi_ids, today_d).values())
+        totals = _sum_totals(db.advance_month_totals(conn, kpi_ids, month).values())
     totals["unpaid"] = sum(1 for r in rows if not int(r["paid"] or 0))
     # 待核（成交/自报自动生成，未确认前不计入任何垫资合计）
     pending_ids = None if all_stores else [int(store["id"])]
@@ -102,12 +104,24 @@ def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *, 
     # ——号码格就在列表里，店员自己就能补（/advance/phone），不用等管理员。
     missing_phone = sum(1 for r in rows if not str(r["phone"] or "").strip())
     pending_missing = sum(1 for r in pending if not str(r["phone"] or "").strip())
+    # 历史未兑付（跨月旧账）：只给管理员看，本月列表本来就看不到它们
+    carry_inbox: List[Dict[str, Any]] = []
+    if is_admin:
+        carry_scope = scope["ids"] if scope["active"] else None
+        carry_inbox = [
+            dict(r)
+            for r in db.advance_carry_over_inbox(
+                conn, month, end=month_end, store_ids=carry_scope
+            )
+        ]
     return render_template(
         "advance.html",
         pending=pending,
         pending_totals=pending_totals,
         missing_phone=missing_phone,
         pending_missing=pending_missing,
+        carry_inbox=carry_inbox,
+        this_month=today_d.replace(day=1),
         rebate_text=db_decl.cents_text(db_decl.rebate_cents(conn)),
         store=store,
         stores=stores,
@@ -169,6 +183,11 @@ def register_advance(app) -> None:
                 return render_template("empty.html")
             today_d = db.today_local()
             is_viewer = g.user["role"] in ("readonly", "city")
+            # 管理员可以翻任意月份；门店 / 只读账号一律锁本月（和原来一样）
+            month_sel = today_d
+            raw_month = (request.values.get("month") or "").strip()
+            if is_admin and raw_month:
+                month_sel = parse_date(raw_month[:7] + "-01", today_d).replace(day=1)
             form = _empty_form(today_d)
             if request.method == "GET":
                 raw_id = request.args.get("advance_id") or ""
@@ -243,7 +262,8 @@ def register_advance(app) -> None:
                     return _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d)
                 flash("垫资已保存，填错了点「改」", "ok")
                 return redirect(url_for("advance_page", store_id=store["id"]))
-            return _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, all_stores=all_stores)
+            return _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d,
+                                   all_stores=all_stores, month=month_sel)
 
     @app.route("/advance/delete", methods=["POST"])
     @login_required
@@ -282,6 +302,9 @@ def register_advance(app) -> None:
                         raise
                 else:
                     flash("已删除这条垫资" if ok else "这条垫资不存在，或已删除", "ok" if ok else "error")
+        # back=carryover：从「历史未兑付」页删的，删完回那一页，别把人甩回本月列表
+        if (request.form.get("back") or "").strip() == "carryover":
+            return redirect(url_for("advance_carryover"))
         return redirect(url_for("advance_page", store_id=sid))
 
     @app.route("/advance/phone", methods=["POST"])
@@ -340,6 +363,39 @@ def register_advance(app) -> None:
         """当前请求的地市 / 经理范围（None = 不限门店）。跟页面显示同一套口径。"""
         city_scope = request_scope(accessible_stores(conn))
         return None if (sid or not city_scope["active"]) else city_scope["ids"]
+
+    @app.route("/advance/carryover")
+    @admin_required
+    def advance_carryover():
+        """历史未兑付：跨月旧账的集中盘点页（垫资页只看本月，旧账平时没入口）。
+
+        只列 `biz_date` 早于本月 1 号的未兑付行；可以在这里删、也可以整月点进
+        `/advance?month=YYYY-MM` 去处理。已兑付的历史账不进来。
+        """
+        today_d = db.today_local()
+        month_start = today_d.replace(day=1)
+        with db.get_db() as conn:
+            stores = accessible_stores(conn)
+            city_scope = request_scope(stores)
+            store_ids = city_scope["ids"] if city_scope["active"] else None
+            rows = db.list_carry_over_advances(conn, month_start, store_ids=store_ids)
+            inbox = [
+                dict(r)
+                for r in db.advance_carry_over_inbox(conn, month_start, store_ids=store_ids)
+            ]
+            total = round(
+                sum((r["broadband"] + r["rebate"] + r["other"] + r["sesame"]) for r in rows), 2
+            )
+            months = sorted({str(r["biz_date"])[:7] for r in rows}, reverse=True)
+            return render_template(
+                "advance_carryover.html",
+                rows=rows,
+                inbox=inbox,
+                total=total,
+                months=months,
+                month_start=month_start,
+                city_scope=city_scope,
+            )
 
     @app.route("/advance/pending")
     @admin_required

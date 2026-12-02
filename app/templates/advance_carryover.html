@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}垫资 · 历史未兑付{% endblock %}
+{% block body %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>历史未兑付垫资</h1>
+    <p class="muted">{{ month_start.year }}年{{ month_start.month }}月之前未兑付的旧账，共 {{ rows|length }} 笔 · 合计 {{ '%.2f'|format(total) }} 元</p>
+  </div>
+  <form method="get" class="page-filters">
+    <a class="btn ghost" href="{{ url_for('advance_page', store_id='all') }}">回垫资</a>
+    <a class="btn ghost" href="{{ url_for('advance_pay', month=month_start.strftime('%Y-%m')) }}">去兑付</a>
+  </form>
+</div>
+
+<div class="kpi-row">
+  <div class="kpi"><div class="muted">历史未兑付合计</div><div class="kpi-num">{{ '%.2f'|format(total) }}</div></div>
+  <div class="kpi"><div class="muted">笔数</div><div class="kpi-num">{{ rows|length }}</div></div>
+  <div class="kpi"><div class="muted">涉及门店</div><div class="kpi-num">{{ inbox|length }}</div></div>
+  <div class="kpi"><div class="muted">涉及月份</div><div class="kpi-num">{{ months|length }}</div></div>
+</div>
+
+{% if inbox %}
+<div class="card">
+  <div class="records-toolbar">
+    <strong>按门店</strong>
+    <span class="muted">点门店名进对应月份的垫资页，可在那里逐条处理</span>
+  </div>
+  <p class="muted" style="margin-top:6px">
+    {% for s in inbox %}
+    <a class="miss-chip" href="{{ url_for('advance_page', store_id=s.store_id, month=s.last_date[:7]) }}">{{ s.store_short or s.store_name }} · {{ s.n }}笔 {{ '%.2f'|format(s.total) }}（{{ s.first_date }}～{{ s.last_date }}）</a>
+    {% endfor %}
+  </p>
+</div>
+{% endif %}
+
+<div class="card deal-records">
+  <div class="records-toolbar">
+    <strong>明细</strong>
+    <span class="muted">{% if months %}月份：{{ months|join('、') }}{% else %}无{% endif %}</span>
+  </div>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th class="left">日期</th>
+          <th class="left">门店</th>
+          <th class="left">号码</th>
+          <th>宽带</th>
+          <th>让利</th>
+          <th>其他</th>
+          <th>芝麻</th>
+          <th>合计</th>
+          <th class="left">备注</th>
+          <th>状态</th>
+          <th class="right">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="left">{{ r.biz_date }}</td>
+          <td class="left">{{ r.store_short or r.store_name }}</td>
+          <td class="left">{{ r.phone or '—' }}</td>
+          <td>{{ '%.2f'|format(r.broadband) if r.broadband else '—' }}</td>
+          <td>{{ '%.2f'|format(r.rebate) if r.rebate else '—' }}</td>
+          <td>{{ '%.2f'|format(r.other) if r.other else '—' }}</td>
+          <td>{{ '%.2f'|format(r.sesame) if r.sesame else '—' }}</td>
+          <td>{{ '%.2f'|format(r.total) }}</td>
+          <td class="left">{{ r.note or '—' }}</td>
+          <td><span class="status wait">未兑</span></td>
+          <td class="right">
+            {% if r.source == 'sesame' %}
+            <span class="muted">导入</span>
+            {% elif r.source == 'imei' %}
+            <span class="muted">让利自动</span>
+            {% else %}
+            <form method="post" action="{{ url_for('advance_delete') }}" onsubmit="return confirm('删除这条历史垫资？删了要重新录入才能补回。')">
+              <input type="hidden" name="store_id" value="{{ r.store_id }}">
+              <input type="hidden" name="advance_id" value="{{ r.id }}">
+              <input type="hidden" name="back" value="carryover">
+              <button class="ghost del-day" type="submit">删</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">顺差让利自动生成的（让利自动）与芝麻官方导入的（导入）都要回各自入口作废，这里不给删。</p>
+  {% else %}
+  <p class="muted">没有跨月未兑付的旧账。</p>
+  {% endif %}
+</div>
+{% endblock %}

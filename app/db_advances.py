@@ -486,6 +486,78 @@ def list_all_advances(
     )
 
 
+def advance_carry_over_inbox(
+    conn: sqlite3.Connection,
+    before: date,
+    *,
+    end: date = date(2026, 12, 31),
+    store_ids: Optional[Sequence[int]] = None,
+) -> List[sqlite3.Row]:
+    """历史遗留：biz_date 早于 before 的未兑付垫资，按店汇总。
+
+    垫资页固定看本月，跨月未兑的旧账就没有入口。这个函数专门给「历史未兑付」
+    盘点用：只列真·旧账（before 之前），当月的不算——当月本来就能在本月列表删。
+    """
+    where = ["a.biz_date < ?", "a.biz_date <= ?", "IFNULL(a.paid, 0) = 0"]
+    params: List[Any] = [before.isoformat(), end.isoformat()]
+    if store_ids is not None:
+        clause, ids = _store_in("a.store_id", store_ids)
+        where.append(clause)
+        params.extend(ids)
+    return list(
+        conn.execute(
+            f"""
+            SELECT a.store_id,
+                   st.short_name AS store_short,
+                   st.name AS store_name,
+                   MIN(a.biz_date) AS first_date,
+                   MAX(a.biz_date) AS last_date,
+                   COUNT(*) AS n,
+                   ROUND(SUM(a.broadband + a.rebate + a.other + a.sesame) / 100.0, 2) AS total
+            FROM advance_posts a
+            JOIN stores st ON st.id = a.store_id
+            WHERE {' AND '.join(where)}
+            GROUP BY a.store_id
+            ORDER BY st.sort_order, st.id
+            """,
+            params,
+        )
+    )
+
+
+def list_carry_over_advances(
+    conn: sqlite3.Connection,
+    before: date,
+    *,
+    end: date = date(2026, 12, 31),
+    store_ids: Optional[Sequence[int]] = None,
+) -> List[sqlite3.Row]:
+    """历史遗留未兑付的明细行（与 advance_carry_over_inbox 同一口径）。"""
+    where = ["a.biz_date < ?", "a.biz_date <= ?", "IFNULL(a.paid, 0) = 0"]
+    params: List[Any] = [before.isoformat(), end.isoformat()]
+    if store_ids is not None:
+        clause, ids = _store_in("a.store_id", store_ids)
+        where.append(clause)
+        params.extend(ids)
+    return list(
+        conn.execute(
+            f"""
+            SELECT a.id, a.store_id, a.user_id, a.created_at, a.updated_at, a.biz_date,
+                   a.phone, a.note, a.paid, a.paid_at, a.paid_by,
+                   {_money_select('a')},
+                   st.name AS store_name, st.short_name AS store_short,
+                   st.city AS store_city, u.display_name AS submitter_name
+            FROM advance_posts a
+            JOIN stores st ON st.id = a.store_id
+            LEFT JOIN users u ON u.id = a.user_id
+            WHERE {' AND '.join(where)}
+            ORDER BY a.biz_date ASC, a.id ASC
+            """,
+            params,
+        )
+    )
+
+
 def advance_inbox(conn: sqlite3.Connection, start: date, end: date) -> List[sqlite3.Row]:
     """区间内未兑付按店汇总，管理员看谁有待兑。"""
     return list(

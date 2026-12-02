@@ -16,8 +16,15 @@
     {% if all_stores %}
     {{ scope_filters(scope.cities, scope.managers, city=scope.city, manager=scope.manager) }}
     {% endif %}
+    {% if is_admin %}
+    <label class="filter">
+      <span>月份</span>
+      <input type="month" name="month" value="{{ month.strftime('%Y-%m') }}" onchange="this.form.submit()">
+    </label>
+    {% endif %}
     {% endif %}
     {% if is_admin %}
+    <a class="btn ghost" href="{{ url_for('advance_carryover') }}">历史未兑付{% if carry_inbox %} · {{ carry_inbox|sum(attribute='n') }} 笔{% endif %}</a>
     <a class="btn ghost" href="{{ url_for('advance_pending', month=month.strftime('%Y-%m')) }}">让利待核{% if pending_totals.n %} · {{ pending_totals.n }} 笔{% endif %}{% if pending_missing %} · 缺号 {{ pending_missing }}{% endif %}</a>
     {% if modules.get('sesame_week') %}
     <a class="btn ghost" href="{{ url_for('sesame_week_page') }}">芝麻周报 / 导入明细</a>
@@ -44,6 +51,7 @@
 <form method="post" class="card advance-form">
   <input type="hidden" name="store_id" value="{{ store.id }}">
   <input type="hidden" name="advance_id" value="{{ form.advance_id }}">
+  <input type="hidden" name="month" value="{{ month.strftime('%Y-%m') }}">
   <div class="deal-grid">
     <p>
       <label>日期</label>

@@ -41,6 +41,18 @@ COL_STORE_NAME = 11
 COL_CATEGORY = 44
 COL_IMEI = 59
 COL_QTY = 63
+COL_PRODUCT_NAME = 48   # 商品名称（「S60t全网通(12+512G) 星星海」这样），用来切机型系列
+
+
+def series_of(product_name: Any) -> str:
+    """机型系列：与 分析库 build_db.series_of 同一口径（按「全网通」切段取前面）。
+
+    交易流水不直接给「系列」，只给整条商品名称；分析库（AI 通报）用的就是
+    这个切法，两边必须一致，否则 V5 提成跳档分母与分析库通报会对不上。
+    """
+    if not product_name:
+        return ""
+    return str(product_name).split("全网通")[0].strip()
 
 CATEGORY_LABELS = {
     "MAIN_STORE": "独立主力店",
@@ -208,12 +220,16 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
             )
             order_no = str((row[COL_ORDER_NO] if len(row) > COL_ORDER_NO else "") or "").strip()
             imei = str((row[COL_IMEI] if len(row) > COL_IMEI else "") or "").strip()
+            # 机型系列（与 分析库 series_of 同一口径：商品名称按「全网通」切段）：
+            # V5 提成跳档分母要按机型判定，聚合时一并留痕，避免事后回去重解析原件。
+            series = series_of(row[COL_PRODUCT_NAME] if len(row) > COL_PRODUCT_NAME else "")
             if order_no:
                 okey = (order_no, doctype, imei)
                 if okey in entry["_seen"]:
                     continue
                 entry["_seen"].add(okey)
-            entry["orders"].append([order_no, doctype, imei, qty])
+            # 单据带上完成日期：机型有效期按销售日判定，不能一律拿「今天」去比
+            entry["orders"].append([order_no, doctype, imei, qty, series, day_iso])
             if doctype == "零售单":
                 entry["sales"] += qty
             else:
@@ -274,6 +290,7 @@ def _recompute_phone_sales(
             continue
         sales_total = 0
         refund_total = 0
+        eligible_total = 0
         seen_orders: Set[Tuple[str, str, str]] = set()
         days: Set[str] = set()
         batches: Set[int] = set()
@@ -293,17 +310,25 @@ def _recompute_phone_sales(
                 except ValueError:
                     parsed_orders = None
             if parsed_orders:
-                for order_no, doctype, imei, qty in parsed_orders:
+                for item in parsed_orders:
+                    order_no, doctype, imei, qty = item[0], item[1], item[2], item[3]
+                    series = str(item[4]) if len(item) > 4 else ""
+                    sold_day = str(item[5]) if len(item) > 5 and item[5] else ""
                     if order_no:
                         okey = (str(order_no), str(doctype), str(imei))
                         if okey in seen_orders:
                             continue
                         seen_orders.add(okey)
                     q = abs(int(qty))
+                    sign = 1 if doctype == "零售单" else -1
                     if doctype == "零售单":
                         sales_total += q
                     else:
                         refund_total += q
+                    # 可办理机型净销量：机型在 AI 白名单，且「销售日」落在机型有效期内。
+                    # 有效期不能用今天去比——8 月的流水不能用 11-14 之后的机型库判。
+                    if series and model_ok(conn, series, sold_day):
+                        eligible_total += sign * q
             else:
                 sales_total += int(r["sales_count"] or 0)
                 refund_total += int(r["refund_count"] or 0)
@@ -312,18 +337,48 @@ def _recompute_phone_sales(
             """
             INSERT INTO store_month_phone_sales(
                 month, store_id, sales_count, refund_count, net_count,
-                days_covered, rows_batches, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                eligible_count, days_covered, rows_batches, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(month, store_id) DO UPDATE SET
                 sales_count=excluded.sales_count,
                 refund_count=excluded.refund_count,
                 net_count=excluded.net_count,
+                eligible_count=excluded.eligible_count,
                 days_covered=excluded.days_covered,
                 rows_batches=excluded.rows_batches,
                 updated_at=excluded.updated_at
             """,
-            (month, sid, sales_total, refund_total, net_total, len(days), len(batches), now),
+            (
+                month, sid, sales_total, refund_total, net_total,
+                max(0, eligible_total), len(days), len(batches), now,
+            ),
         )
+
+
+def model_ok(conn: sqlite3.Connection, series: str, sold_day: Optional[str]) -> bool:
+    """机型在 AI 可办理白名单内，且**销售日**落在该机型有效期内。
+
+    `sold_day` 为空（老数据没有完成日期）时只判白名单，不判有效期——宁可算进
+    分母也不悄悄漏掉一台，漏了会虚高提成档位。
+    """
+    if not series:
+        return False
+    row = conn.execute(
+        "SELECT valid_from, valid_until, status FROM ai_model_whitelist WHERE series=?",
+        (series,),
+    ).fetchone()
+    if row is None or (row["status"] or "") != "active":
+        return False
+    day = (sold_day or "").strip()
+    if not day:
+        return True
+    vfrom = (row["valid_from"] or "").strip()
+    vuntil = (row["valid_until"] or "").strip()
+    if vfrom and day < vfrom:
+        return False
+    if vuntil and day >= vuntil:
+        return False
+    return True
 
 
 def import_transaction_file(
@@ -927,7 +982,52 @@ def list_import_batches(conn: sqlite3.Connection, month: str) -> List[Dict[str, 
             d["unmatched"] = []
         out.append(d)
     return out
+AI_ATTACH_JUMP_RATE = 0.40   # V5 §2.1：AI 搭载率 ≥ 40% 触发全月提成跳档
 
+
+
+def ai_attach_block(eligible: int, ai_units: int, month_imported: bool) -> Dict[str, Any]:
+    """V5 §2.1 AI 提成跳档判定：只出口径，不出金额。
+
+    口径（V5 定稿 §2.1 / 10 月对账稿）：
+      AI 搭载率 = 结算单核定 AI 提成台数（档5+档6） ÷ 可办理机型手机净销量
+      ≥ 40% → 全月重算，档5 100 元/台、档6 90 元/台；未达按 60／50 元/台。
+
+    **这里故意不算钱**：分子必须等结算单核定的档5/档6 台数（门店自报的 AI 台数
+    不等于结算单台数），把自报台数 × 单价当提成就是改口径。所以：
+      - 分母有数 → 出「可办理机型净销量」，并标明待结算单；
+      - 分子也齐了才判档；否则 `tier_ready=False`，页面写「待结算单」。
+    """
+    eligible = max(0, int(eligible or 0))
+    ai_units = max(0, int(ai_units or 0))
+    if not month_imported:
+        state = "NO_IMPORT"
+    elif eligible <= 0:
+        state = "NO_ELIGIBLE"
+    else:
+        state = "READY"
+    rate = (ai_units / eligible) if eligible > 0 else None
+    return {
+        "eligible_denominator": eligible if month_imported else None,
+        "ai_units_for_tier": ai_units if eligible > 0 else None,
+        "ai_attach_rate": rate,
+        "ai_tier": ("jump" if (rate is not None and rate >= AI_ATTACH_JUMP_RATE) else "base")
+        if rate is not None
+        else "",
+        "ai_tier_label": _tier_label(rate, state),
+        "ai_attach_state": state,
+    }
+
+
+def _tier_label(rate: Optional[float], state: str) -> str:
+    """档位文案：分母为 0 是「无 AI 机型成交」，不是「待结算单」，不能混。"""
+    if state == "NO_IMPORT":
+        return "未导入流水"
+    if state == "NO_ELIGIBLE":
+        return "无 AI 机型成交"
+    if rate is None:
+        return "待结算单"
+    return "跳档（档5/档6 100/90）" if rate >= AI_ATTACH_JUMP_RATE else "基准价（档5/档6 60/50）"
 
 def get_month_carry_view(
     conn: sqlite3.Connection, month: str, *, auto_build: bool = True, uid: Optional[int] = None
@@ -1070,6 +1170,12 @@ def get_month_carry_view(
             "score": score_val,
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
+            # V5 §2.1 提成跳档判定（只出档位，不出金额——单价要等结算单核台数）
+            **ai_attach_block(
+                int((sales_rows.get(sid) or {}).get("eligible_count") or 0),
+                c["n_ai"] if c else num_detail[sid]["n_ai"],
+                month_imported,
+            ),
             "detail": num_detail[sid]["detail"],
             "sources": srcs,
             "source_summary": source_summary,
