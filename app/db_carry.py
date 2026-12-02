@@ -101,6 +101,19 @@ def is_month_locked(conn: sqlite3.Connection, month: str) -> bool:
     return row is not None
 
 
+def has_any_import(conn: sqlite3.Connection, month: str) -> bool:
+    """本月是否已导入过任何交易流水（或手工补过分母）。
+
+    V5 分母口径（2026-12-02 用户拍板）：只要本月有流水入库，没卖到手机的店就是
+    「销量 0」按 0 台计（保底 40 分），不再挂「待导入分母」卡住整月确认。
+    真正「没导入过」才保留 NO_DENOMINATOR。
+    """
+    row = conn.execute(
+        "SELECT 1 FROM store_carry_import WHERE month=? LIMIT 1", (month,)
+    ).fetchone()
+    return row is not None
+
+
 def _parse_finish_date(val: Any) -> Tuple[str, str]:
     """返回 (YYYY-MM, YYYY-MM-DD)；解析失败返回 ('', '')。"""
     if isinstance(val, datetime):
@@ -619,6 +632,9 @@ def build_month_carry(
         ).fetchall()
     }
 
+    # 本月已有流水入库 → 没手机成交的 V5 店按 0 台计（ZERO_DENOMINATOR，40 分保底）；
+    # 只有整月一份流水都没导过，才是真的「待导入分母」。
+    imported = has_any_import(conn, month)
     as_of = month_last_day(month)
     num_map = numerator_of_month(conn, store_ids, as_of)
     codes_snap = json.dumps(list(NUMERATOR_CODES), ensure_ascii=False)
@@ -631,6 +647,8 @@ def build_month_carry(
             continue
         num = num_map[sid]
         denom = denom_map.get(sid)
+        if denom is None and imported:
+            denom = 0
         calc = v5_score.carry_score(num["total"], denom)
         db_state = "DRAFT" if calc["state"] == "OK" else calc["state"]
         conn.execute(
@@ -782,6 +800,21 @@ def confirm_month(
             "SELECT store_id, state FROM store_month_carry WHERE month=?", (month,)
         ).fetchall()
     }
+    # 本月流水已导入时，缺行/NO_DENOMINATOR 的店按 0 台重算一次再判（口径见 has_any_import）
+    stale = [
+        int(st["id"])
+        for st in v5_stores
+        if (carry_map.get(int(st["id"])) is None
+            or carry_map[int(st["id"])]["state"] == "NO_DENOMINATOR")
+    ]
+    if stale and has_any_import(conn, month):
+        build_month_carry(conn, month, uid=uid, only_store_ids=stale)
+        carry_map = {
+            int(r["store_id"]): dict(r)
+            for r in conn.execute(
+                "SELECT store_id, state FROM store_month_carry WHERE month=?", (month,)
+            ).fetchall()
+        }
     missing_names = []
     for st in v5_stores:
         row = carry_map.get(int(st["id"]))
@@ -910,6 +943,8 @@ def get_month_carry_view(
         ORDER BY sort_order, id
         """
     ).fetchall()
+    # 本月只要有过流水入库，没卖到手机的店一律按 0 台（见 has_any_import 的说明）
+    month_imported = has_any_import(conn, month)
     if not active_v5 or not v5_stores:
         return {
             "active": active_v5,
@@ -989,6 +1024,13 @@ def get_month_carry_view(
         score_val = c["score"] if c else None
         rate_val = c["carry_rate"] if c else None
         denom_val = c["denominator_count"] if c else (s["net_count"] if s else None)
+        if denom_val is None and month_imported:
+            # 本月流水已导入、这家店没卖到手机 → 0 台，不是「未导入」
+            denom_val = 0
+            if state == "NO_DENOMINATOR":
+                state = "ZERO_DENOMINATOR"
+                score_val = v5_score.carry_score(0, 0)["score"]
+                rate_val = v5_score.carry_score(0, 0)["rate"]
         if state == "NO_DENOMINATOR" or score_val is None:
             missing_denom += 1
         else:
@@ -1005,7 +1047,8 @@ def get_month_carry_view(
                 f" 等{len(srcs)}批" if len(srcs) > 1 else ""
             )
         else:
-            source_summary = "未导入"
+            # 本月流水已导入但没有这台店的手机成交 → 分母来源写「本月无手机成交」，不写「未导入」
+            source_summary = "本月无手机成交" if month_imported else "未导入"
 
         item = {
             "store_id": sid,
@@ -1087,6 +1130,8 @@ def store_today_carry_card(
         (month, sid),
     ).fetchone()
     denom = int(sales_row["net_count"]) if sales_row is not None else None
+    if denom is None and has_any_import(conn, month):
+        denom = 0   # 本月流水已导入、本店无手机成交 → 0 台，卡上别写「分母待导」
     calc = v5_score.carry_score(num["total"], denom)
     return {
         "mode": "v5",

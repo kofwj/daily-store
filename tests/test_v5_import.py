@@ -341,10 +341,11 @@ def test_today_carry_card_v5_hidden_and_legacy(tmp_db, admin_client):
     assert "94.9 分" not in h_v5
     assert "预计考核" not in h_v5
 
-    # 2. V5 门店（无分母）：显示五类累计 + 分母待导
+    # 2. V5 门店（本月有流水、本店一台没卖）：按 0 台计（2026-12-02 拍板），不再写「分母待导」
     h_v5_empty = admin_client.get(f"/today?store_id={b['id']}&date=2026-11-20").get_data(as_text=True)
     assert "业务搭载率" in h_v5_empty
-    assert "分母待导" in h_v5_empty
+    assert "净销 0" in h_v5_empty
+    assert "分母待导" not in h_v5_empty
 
     # 3. 电信专营（圆融同类）：第 4 张卡隐藏
     h_tel = admin_client.get(f"/today?store_id={gamma_id}&date=2026-11-20").get_data(as_text=True)
@@ -408,3 +409,44 @@ def test_mixed_empty_order_no_not_dropped(tmp_db):
             (a["id"],),
         ).fetchone()
         assert (ps["sales_count"], ps["refund_count"], ps["net_count"]) == (3, 1, 2)
+
+
+def test_zero_sales_counts_as_zero_not_missing(tmp_db):
+    """本月已导流水但该店没有手机成交 → 分母按 0 台计（40 分保底），不是 NO_DENOMINATOR。
+
+    2026-12-02 用户拍板：手机销量为 0 就计入 0，别挂「待导入分母」卡住整月确认。
+    """
+    with db.get_db() as conn:
+        a, b = _enable_sample_v5(conn)          # a 有成交、b 一台没卖
+        data = _make_tx_xlsx([("零售单", "2026-11-20", a["name"], "手机", 10)])
+        db_carry.import_transaction_file(conn, "2026-11", "nov.xlsx", data)
+
+        view = db_carry.get_month_carry_view(conn, "2026-11")
+        row_b = view["by_store_id"][b["id"]]
+        assert row_b["denominator"] == 0
+        assert row_b["score"] == 40.0
+        assert row_b["state"] == "ZERO_DENOMINATOR"
+        assert row_b["source_summary"] == "本月无手机成交"
+        # 没卖手机的店不再计入「分母未导入」KPI
+        assert view["kpi"]["missing_denom"] == 0
+
+        # 整月可以正常确认，不会被 b 卡住
+        cnt = db_carry.confirm_month(conn, "2026-11")
+        assert cnt == 2
+        assert conn.execute(
+            "SELECT state FROM store_month_carry WHERE month='2026-11' AND store_id=?",
+            (b["id"],),
+        ).fetchone()["state"] == "CONFIRMED"
+
+
+def test_no_import_keeps_no_denominator(tmp_db):
+    """整月一份流水都没导过 → 仍是「待导入分母」，不凭空记 0。"""
+    with db.get_db() as conn:
+        a, b = _enable_sample_v5(conn)
+        view = db_carry.get_month_carry_view(conn, "2026-11")
+        row_b = view["by_store_id"][b["id"]]
+        assert row_b["denominator"] is None
+        assert row_b["state"] == "NO_DENOMINATOR"
+        assert row_b["source_summary"] == "未导入"
+        with pytest.raises(ValueError, match="分母未导入"):
+            db_carry.confirm_month(conn, "2026-11")

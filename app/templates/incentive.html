@@ -97,7 +97,7 @@
           <td>{{ r.n_gift2g }}</td>
           <td>{{ r.n_welcome }}</td>
           <td><strong>{{ r.numerator }}</strong></td>
-          <td>{% if r.denominator is not none %}{{ r.denominator }}{% else %}<span class="neg">未导入</span>{% endif %}</td>
+          <td>{% if r.denominator is not none %}{{ r.denominator }}{% if r.denominator == 0 and r.state != 'NO_DENOMINATOR' %} <span class="muted">（无手机成交）</span>{% endif %}{% else %}<span class="neg">未导入</span>{% endif %}</td>
           <td>{% if r.rate is not none %}{{ '%.1f%%'|format(r.rate * 100) }}{% else %}—{% endif %}</td>
           <td><strong>{% if r.score is not none %}{{ '%.1f'|format(r.score) }}{% else %}—{% endif %}</strong></td>
           <td>

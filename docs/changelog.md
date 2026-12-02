@@ -6,6 +6,13 @@
 
 ---
 
+## 2026-12-02
+- V5 分母口径 V0.5.02（手机销量为 0 就计入 0 台，不再挂「待导入分母」；管理员有感＝考核页三家没卖到手机的店显示 0 台 / 40 分保底、整月确认不再被它们卡住）：
+  - **口径**：本月只要导入过任何一份交易流水，V5 门店没有手机成交即按 0 台计（`ZERO_DENOMINATOR`，40 分保底）；只有整月一份流水都没导过才保留 `NO_DENOMINATOR`。判定收在 `db_carry.has_any_import()` 一处，`build_month_carry / get_month_carry_view / store_today_carry_card / confirm_month` 共用。
+  - **页面**：`/incentive` 分母列对 0 台标注「无手机成交」，分母来源写「本月无手机成交」而非「未导入」；`/today` 第 4 张卡显示「净销 0」而非「分母待导」；`missing_denom` KPI 不再把 0 销量计入。
+  - **整月确认**：`confirm_month` 对缺行/`NO_DENOMINATOR` 的门店先按 0 台重算一次再判，避免 0 销量店永久卡住月结。
+  - **11 月不补导**（2026-12-02 用户拍板）：11 月分母保持空白，只在 12 月起按新口径执行。
+
 ## 2026-12-01
 - V5 搭载率考核 V0.5.00（南通主控 13 店启用搭载率计分，接入交易流水手机净销量与自动日更；店员有感＝今日填报第 4 张卡改为「业务搭载率」，不再显示作废的旧奖罚金额；管理员有感＝考核页新增 V5 搭载率考核区与交易流水导入页，支持确认/锁月/解锁与导出数值列；不影响 2026-10 及以前任何历史数据）：
   - **数据模型（迁移 22）**：`stores` 补 `v5_scheme / v5_category / v5_from_month / affiliated_to` 4 列；新建 `store_carry_import / store_carry_rows / store_month_phone_sales / store_month_carry / store_carry_audit` 5 张表；按私有种子 `app/stores_v5_seed.py` 按 `code` 回填南通 14 店与泰州 10 店，补建 `zhongnan-dayoujing`；`backup.py` `OPTIONAL_TABLES` 同步补齐。
