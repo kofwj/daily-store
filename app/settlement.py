@@ -114,8 +114,12 @@ def build_settlement_rows(conn, stores: Iterable[Any], as_of: date) -> List[Dict
         adv = advances.get(store["id"], {"total": 0.0})
         inv = invoices.get(int(store["id"])) or {}
         # V5 门店：旧奖罚金额不再采信（V5 已取代奖罚口径），改出 V5 值与提成档位。
-        # 其它口径（泰州 LEGACY_TAIZHOU / 未启用 V5 的月份）仍保留旧 net，不动历史。
-        is_v5 = ((store["v5_scheme"] if "v5_scheme" in store.keys() else "") or "") == "V5"
+        # 但只在 V5 生效月份之后才算「取代」：导出 2026-10 这类 V5 之前的历史月，
+        # 那会儿本来就按旧奖罚结算，抹成空白等于把已发过的钱抹掉。
+        # 其它口径（泰州 LEGACY_TAIZHOU）始终保留旧 net，不动历史。
+        scheme = (store["v5_scheme"] if "v5_scheme" in store.keys() else "") or ""
+        v5_from = (store["v5_from_month"] if "v5_from_month" in store.keys() else "") or ""
+        is_v5 = scheme == "V5" and as_of.strftime("%Y-%m") >= (v5_from or "2026-11")
         cv = carry_view["by_store_id"].get(int(store["id"])) if is_v5 else None
         legacy_net = judged["net"]
         out.append(

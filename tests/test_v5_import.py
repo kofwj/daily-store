@@ -524,3 +524,45 @@ def test_model_ok_uses_sales_day_not_today(tmp_db):
         assert db_carry.model_ok(conn, "iQOO 16", "2026-12-01") is False
         # 老数据没有完成日期：只判白名单，宁可算进分母也不悄悄漏
         assert db_carry.model_ok(conn, "X500", "") is True
+
+
+def test_settlement_legacy_net_kept_before_v5_month(tmp_db, admin_client):
+    """V5 之前的历史月份导出底稿：那会儿就是按旧奖罚结算，不能被抹成空白。
+
+    回归点：`is_v5` 原来只判 `v5_scheme`，2026-10 的底稿也会把旧金额清空，
+    等于把已经发过的钱抹掉。必须按 `v5_from_month` 卡月份。
+    """
+    with db.get_db() as conn:
+        a, _ = _enable_sample_v5(conn)   # v5_from_month = 2026-11
+        uid = int(conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()["id"])
+        # 10 月做满 AI＋直降，按旧规则应得奖（旧 net 非 0）
+        db.save_daily(
+            conn, store_id=a["id"], biz_date=date(2026, 10, 20), user_id=uid,
+            values={"ai_contract": 12, "new_cut": 2}, note="",
+        )
+
+    wb = openpyxl.load_workbook(io.BytesIO(
+        admin_client.get("/incentive.xlsx?month=2026-10").get_data()
+    ))
+    ws = wb["移动接入"]
+    row = None
+    for r in range(5, ws.max_row + 1):
+        if ws[f"B{r}"].value == a["name"]:
+            row = r
+            break
+    assert row is not None
+    # 10 月还没上 V5 → 旧奖罚金额必须照旧写进 S 列
+    assert ws[f"S{row}"].value is not None
+
+    # 11 月（V5 生效月起）才改成「按 V5 计」清空旧金额
+    wb2 = openpyxl.load_workbook(io.BytesIO(
+        admin_client.get("/incentive.xlsx?month=2026-11").get_data()
+    ))
+    ws2 = wb2["移动接入"]
+    row2 = None
+    for r in range(5, ws2.max_row + 1):
+        if ws2[f"B{r}"].value == a["name"]:
+            row2 = r
+            break
+    assert row2 is not None
+    assert ws2[f"S{row2}"].value is None
