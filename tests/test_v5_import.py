@@ -253,6 +253,7 @@ def test_incentive_sales_web_and_xlsx_v5_columns(tmp_db, admin_client):
     found = False
     for r in range(5, ws.max_row + 1):
         if ws[f"B{r}"].value == a["name"]:
+            assert ws[f"S{r}"].value is None  # V5 门店不再写入作废的旧奖罚金额
             assert ws[f"T{r}"].value == 0.333
             assert ws[f"U{r}"].value == 94.9
             assert not str(ws[f"U{r}"].value).startswith("=")
@@ -468,13 +469,46 @@ def test_ai_attach_block_tiers(tmp_db):
         assert blk["eligible_denominator"] == 0
         assert blk["ai_tier_label"] == "无 AI 机型成交"
 
-        # 3. 有分母：≥40% 跳档、<40% 基准价
+        # 3. 有分母但未传入结算单核定台数（None）→ 必须写「待结算单」，不得代入门店自报数
+        blk = db_carry.ai_attach_block(10, None, True)
+        assert blk["ai_attach_state"] == "READY"
+        assert blk["ai_attach_rate"] is None
+        assert blk["ai_tier"] == ""
+        assert blk["ai_tier_label"] == "待结算单"
+
+        # 4. 传入结算单核定台数：≥40% 跳档、<40% 基准价
         blk = db_carry.ai_attach_block(10, 5, True)
         assert blk["ai_tier"] == "jump" and blk["ai_attach_state"] == "READY"
         assert abs(blk["ai_attach_rate"] - 0.5) < 1e-9
         blk = db_carry.ai_attach_block(10, 3, True)
         assert blk["ai_tier"] == "base"
         assert "基准价" in blk["ai_tier_label"]
+
+        # 5. get_month_carry_view 不得把门店自报 n_ai 代入判档
+        uid = int(conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()["id"])
+        db.save_daily(
+            conn, store_id=a["id"], biz_date=date(2026, 12, 1), user_id=uid,
+            values={"ai_contract": 10}, note="",
+        )
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Sheet1"
+        hdr = [""] * 64
+        hdr[0], hdr[1], hdr[3], hdr[11], hdr[44], hdr[48], hdr[59], hdr[63] = (
+            "单据类型", "单据编码", "完成日期", "门店名称", "品类", "商品名称", "IMEI", "销量"
+        )
+        ws.append(hdr)
+        r = [""] * 64
+        r[0], r[1], r[3], r[11], r[44], r[48], r[59], r[63] = (
+            "零售单", "RL9901", "2026/12/01", a["name"], "手机", "X500全网通(12+256G)", "869901", 1
+        )
+        ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        db_carry.import_transaction_file(conn, "2026-12", "dec1.xlsx", buf.getvalue())
+        row_a = db_carry.get_month_carry_view(conn, "2026-12")["by_store_id"][a["id"]]
+        assert row_a["eligible_denominator"] == 1
+        assert row_a["ai_tier_label"] == "待结算单"
 
 
 def test_model_ok_uses_sales_day_not_today(tmp_db):

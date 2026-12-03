@@ -820,3 +820,38 @@ def test_advance_page_month_filter_only_for_admin(tmp_db, admin_client):
     page = c.get(f"/advance?store_id=all&month={last_month}").get_data(as_text=True)
     assert 'name="month"' in page
     assert f'value="{last_month}"' in page
+
+
+def test_advance_carryover_source_and_post_2026_dates(tmp_db, admin_client):
+    """历史未兑付页：source='imei' 行显示「让利自动」而非「删」；2027 年日期不被 2026-12-31 截断。"""
+    from datetime import date, timedelta
+
+    c = admin_client
+    today_d = db.today_local()
+    last_month_end = today_d.replace(day=1) - timedelta(days=1)
+    with db.get_db() as conn:
+        sid = conn.execute("SELECT id FROM stores WHERE code='store-alpha'").fetchone()["id"]
+        admin_id = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO advance_posts(store_id, user_id, created_at, biz_date, phone, rebate, note, paid, source)
+            VALUES (?, ?, ?, ?, '13800009999', 10000, '顺差让利自动', 0, 'imei')
+            """,
+            (sid, admin_id, "2026-11-28T10:00:00", last_month_end.isoformat()),
+        )
+        # 2027 年跨月查询不应被硬编码的 2026-12-31 过滤掉
+        conn.execute(
+            """
+            INSERT INTO advance_posts(store_id, user_id, created_at, biz_date, phone, rebate, note, paid, source)
+            VALUES (?, ?, ?, '2027-01-15', '13800008888', 20000, '2027旧账', 0, '')
+            """,
+            (sid, admin_id, "2027-01-15T10:00:00"),
+        )
+        rows_2027 = db.list_carry_over_advances(conn, date(2027, 2, 1))
+        assert any(r["biz_date"] == "2027-01-15" for r in rows_2027)
+        inbox_2027 = db.advance_carry_over_inbox(conn, date(2027, 2, 1))
+        assert any(r["last_date"] == "2027-01-15" for r in inbox_2027)
+
+    page = c.get("/advance/carryover").get_data(as_text=True)
+    assert "让利自动" in page
+    assert 'name="back" value="carryover"' not in page

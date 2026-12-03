@@ -261,6 +261,8 @@ def register_advance(app) -> None:
                         flash("这条垫资不存在", "error")
                     return _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d)
                 flash("垫资已保存，填错了点「改」", "ok")
+                if is_admin and raw_month:
+                    return redirect(url_for("advance_page", store_id=store["id"], month=month_sel.strftime("%Y-%m")))
                 return redirect(url_for("advance_page", store_id=store["id"]))
             return _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d,
                                    all_stores=all_stores, month=month_sel)

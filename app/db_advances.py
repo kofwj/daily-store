@@ -490,7 +490,7 @@ def advance_carry_over_inbox(
     conn: sqlite3.Connection,
     before: date,
     *,
-    end: date = date(2026, 12, 31),
+    end: Optional[date] = None,
     store_ids: Optional[Sequence[int]] = None,
 ) -> List[sqlite3.Row]:
     """历史遗留：biz_date 早于 before 的未兑付垫资，按店汇总。
@@ -498,8 +498,11 @@ def advance_carry_over_inbox(
     垫资页固定看本月，跨月未兑的旧账就没有入口。这个函数专门给「历史未兑付」
     盘点用：只列真·旧账（before 之前），当月的不算——当月本来就能在本月列表删。
     """
-    where = ["a.biz_date < ?", "a.biz_date <= ?", "IFNULL(a.paid, 0) = 0"]
-    params: List[Any] = [before.isoformat(), end.isoformat()]
+    where = ["a.biz_date < ?", "IFNULL(a.paid, 0) = 0"]
+    params: List[Any] = [before.isoformat()]
+    if end is not None:
+        where.append("a.biz_date <= ?")
+        params.append(end.isoformat())
     if store_ids is not None:
         clause, ids = _store_in("a.store_id", store_ids)
         where.append(clause)
@@ -529,12 +532,15 @@ def list_carry_over_advances(
     conn: sqlite3.Connection,
     before: date,
     *,
-    end: date = date(2026, 12, 31),
+    end: Optional[date] = None,
     store_ids: Optional[Sequence[int]] = None,
 ) -> List[sqlite3.Row]:
     """历史遗留未兑付的明细行（与 advance_carry_over_inbox 同一口径）。"""
-    where = ["a.biz_date < ?", "a.biz_date <= ?", "IFNULL(a.paid, 0) = 0"]
-    params: List[Any] = [before.isoformat(), end.isoformat()]
+    where = ["a.biz_date < ?", "IFNULL(a.paid, 0) = 0"]
+    params: List[Any] = [before.isoformat()]
+    if end is not None:
+        where.append("a.biz_date <= ?")
+        params.append(end.isoformat())
     if store_ids is not None:
         clause, ids = _store_in("a.store_id", store_ids)
         where.append(clause)
@@ -543,7 +549,7 @@ def list_carry_over_advances(
         conn.execute(
             f"""
             SELECT a.id, a.store_id, a.user_id, a.created_at, a.updated_at, a.biz_date,
-                   a.phone, a.note, a.paid, a.paid_at, a.paid_by,
+                   a.phone, a.note, a.paid, a.paid_at, a.paid_by, a.source,
                    {_money_select('a')},
                    st.name AS store_name, st.short_name AS store_short,
                    st.city AS store_city, u.display_name AS submitter_name

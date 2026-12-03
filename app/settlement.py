@@ -346,8 +346,12 @@ def _write_store_row(
         f"=MAX(0,MIN(100,IF(J{row}<100,J{row}*0.5+N{row}*0.3+Q{row}*0.2,100)))"
     )
     ws[f"R{row}"] = f"={bonus_formula(f'I{row}', grade)}"
-    ws[f"S{row}"] = data["net"]
-    ws[f"S{row}"].comment = Comment(f"{data['label']} · {data['money_text']}", "store-daily")
+    if data.get("is_v5"):
+        ws[f"S{row}"] = None
+        ws[f"S{row}"].comment = Comment("V5 门店已取代旧奖罚口径，不计旧金额", "store-daily")
+    else:
+        ws[f"S{row}"] = data["net"]
+        ws[f"S{row}"].comment = Comment(f"{data['label']} · {data['money_text']}", "store-daily")
     # V5 搭载率考核 4 列（写死数值，不用 Excel 公式）
     if carry:
         ws[f"T{row}"] = carry["rate"]

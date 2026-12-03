@@ -986,30 +986,30 @@ AI_ATTACH_JUMP_RATE = 0.40   # V5 §2.1：AI 搭载率 ≥ 40% 触发全月提�
 
 
 
-def ai_attach_block(eligible: int, ai_units: int, month_imported: bool) -> Dict[str, Any]:
+def ai_attach_block(
+    eligible: int, ai_units: Optional[int], month_imported: bool
+) -> Dict[str, Any]:
     """V5 §2.1 AI 提成跳档判定：只出口径，不出金额。
 
     口径（V5 定稿 §2.1 / 10 月对账稿）：
       AI 搭载率 = 结算单核定 AI 提成台数（档5+档6） ÷ 可办理机型手机净销量
       ≥ 40% → 全月重算，档5 100 元/台、档6 90 元/台；未达按 60／50 元/台。
 
-    **这里故意不算钱**：分子必须等结算单核定的档5/档6 台数（门店自报的 AI 台数
-    不等于结算单台数），把自报台数 × 单价当提成就是改口径。所以：
-      - 分母有数 → 出「可办理机型净销量」，并标明待结算单；
-      - 分子也齐了才判档；否则 `tier_ready=False`，页面写「待结算单」。
+    **这里故意不算钱，也绝不代入门店自报台数**：分子必须等结算单核定的档5/档6 台数，
+    未传核定台数（`ai_units is None`）时 `rate=None`，页面固定写「待结算单」。
     """
     eligible = max(0, int(eligible or 0))
-    ai_units = max(0, int(ai_units or 0))
     if not month_imported:
         state = "NO_IMPORT"
     elif eligible <= 0:
         state = "NO_ELIGIBLE"
     else:
         state = "READY"
-    rate = (ai_units / eligible) if eligible > 0 else None
+    settled = max(0, int(ai_units)) if ai_units is not None else None
+    rate = (settled / eligible) if (eligible > 0 and settled is not None) else None
     return {
         "eligible_denominator": eligible if month_imported else None,
-        "ai_units_for_tier": ai_units if eligible > 0 else None,
+        "ai_units_for_tier": settled if eligible > 0 else None,
         "ai_attach_rate": rate,
         "ai_tier": ("jump" if (rate is not None and rate >= AI_ATTACH_JUMP_RATE) else "base")
         if rate is not None
@@ -1170,10 +1170,10 @@ def get_month_carry_view(
             "score": score_val,
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
-            # V5 §2.1 提成跳档判定（只出档位，不出金额——单价要等结算单核台数）
+            # V5 §2.1 提成跳档判定：分子须等结算单核定台数，绝不代入门店自报 n_ai
             **ai_attach_block(
                 int((sales_rows.get(sid) or {}).get("eligible_count") or 0),
-                c["n_ai"] if c else num_detail[sid]["n_ai"],
+                None,
                 month_imported,
             ),
             "detail": num_detail[sid]["detail"],
