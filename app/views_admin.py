@@ -404,7 +404,19 @@ def register_admin(app) -> None:
                 if (carry["active"] and has_schemes and any((s["v5_scheme"] or "") == "LEGACY_TAIZHOU" for s in visible_stores))
                 else visible_stores
             )
-            mobile_codes = {int(s["id"]): (s["mobile_code"] or "").strip() for s in visible_stores}
+            # 门店概况列照通报表的格式：大区 / 地市 / 门店名称 / 移动编码 / 区域经理 / 店长
+            store_meta = {
+                int(s["id"]): {
+                    "region_group": (s["region_group"] or "").strip() or "—",
+                    "city": (s["city"] or "").strip() or "—",
+                    "name": s["name"],
+                    "short_name": (s["short_name"] or "").strip() or s["name"],
+                    "mobile_code": (s["mobile_code"] or "").strip(),
+                    "area_manager": (s["area_manager"] or "").strip() or "—",
+                    "store_manager": (s["store_manager"] or "").strip() or "—",
+                }
+                for s in visible_stores
+            }
             # 抬头写「数据到哪天」，不是写今天：日报当晚才填，白天今天通常还是空的
             data_through = db.last_report_date(
                 conn, [int(s["id"]) for s in visible_stores], month, as_of
@@ -449,7 +461,7 @@ def register_admin(app) -> None:
                 area=area,
                 cities=cities,
                 areas=areas,
-                mobile_codes=mobile_codes,
+                store_meta=store_meta,
                 store_count=len(visible_stores),
             )
 

@@ -2295,3 +2295,11 @@ table.v5-carry-table th { white-space: nowrap; }
 .incentive-shot .shot-scope { font-size: 12px; color: var(--muted); margin-top: 4px; }
 #incentiveShot.shot-capture .table-scroll { overflow: visible; max-width: none; }
 .incentive-store-code { font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }
+
+/* 搭载率考核表：门店概况列照通报表——分组表头 + 门店名称左对齐、编码等宽对齐 */
+table.v5-carry-table thead tr:first-child th.g-profile { background: var(--accent-soft); color: var(--ink); }
+table.v5-carry-table thead tr:first-child th.g-carry { background: #dbeafe; color: #1e3a8a; }
+table.v5-carry-table th.store-name,
+table.v5-carry-table td.store-name { text-align: left; }
+table.v5-carry-table td.store-name { font-weight: 700; }
+table.v5-carry-table td.incentive-store-code { text-align: center; }

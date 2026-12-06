@@ -304,3 +304,21 @@ def test_carry_table_drops_state_column(tmp_db, admin_client):
     assert "V5 搭载率考核" in page
     assert "待导入分母" not in page
     assert "<th>状态</th>" not in page
+
+
+def test_carry_table_mirrors_bulletin_profile_columns(tmp_db, admin_client):
+    """搭载率表的门店概况照通报表：大区 / 地市 / 门店名称 / 移动编码 / 区域经理 / 店长 各占一列。"""
+    from app import db as _db
+
+    with _db.get_db() as conn:
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='MAIN_STORE', v5_from_month='2026-11' "
+            "WHERE code='store-alpha'"
+        )
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert '<th colspan="6" class="g-profile">门店概况</th>' in page
+    for head in ("大区", "地市", "移动编码", "区域经理", "店长"):
+        assert f"<th>{head}</th>" in page, head
+    assert '<th class="store-name">门店名称</th>' in page
+    # 编码单独一列，不再塞在门店名下面
+    assert '<td class="incentive-store-code">10000001</td>' in page

@@ -118,7 +118,17 @@
     <table class="data v5-carry-table">
       <thead>
         <tr>
-          <th>门店</th>
+          <th colspan="6" class="g-profile">门店概况</th>
+          <th colspan="9" class="g-carry">考核明细</th>
+          <th class="v5-ops" rowspan="2">操作</th>
+        </tr>
+        <tr>
+          <th>大区</th>
+          <th>地市</th>
+          <th class="store-name">门店名称</th>
+          <th>移动编码</th>
+          <th>区域经理</th>
+          <th>店长</th>
           <th>AI</th>
           <th>直降</th>
           <th>顺差</th>
@@ -128,16 +138,18 @@
           <th>手机净销量</th>
           <th>搭载率</th>
           <th>得分</th>
-          <th class="v5-ops">操作</th>
         </tr>
       </thead>
       <tbody>
         {% for r in carry.rows %}
+        {% set m = store_meta.get(r.store_id) or {} %}
         <tr>
-          <td>
-            <strong>{{ r.name }}</strong>
-            <div class="muted incentive-store-code">{{ mobile_codes.get(r.store_id) or '无移动编码' }}</div>
-          </td>
+          <td>{{ m.region_group or '—' }}</td>
+          <td>{{ m.city or '—' }}</td>
+          <td class="store-name">{{ m.name or r.name }}</td>
+          <td class="incentive-store-code">{{ m.mobile_code or '—' }}</td>
+          <td>{{ m.area_manager or '—' }}</td>
+          <td>{{ m.store_manager or '—' }}</td>
           <td>{{ r.n_ai }}</td>
           <td>{{ r.n_cut }}</td>
           <td>{{ r.n_rebate }}</td>
@@ -221,7 +233,7 @@
           <td>
             {{ row.name }}
             <div class="muted">店长 {{ row.store_manager or '—' }}</div>
-            <div class="muted incentive-store-code">{{ mobile_codes.get(row.store_id) or '无移动编码' }}</div>
+            <div class="muted incentive-store-code">{{ store_meta.get(row.store_id, {}).get('mobile_code') or '—' }}</div>
           </td>
           <td>
             {{ row.scheme }}
@@ -282,7 +294,7 @@
           {% endif %}
           <td class="left">
             {{ r.store.name }}{% if not r.reported %} <span class="miss-tag">未交</span>{% endif %}
-            <div class="muted incentive-store-code">{{ mobile_codes.get(r.store.id) or '无移动编码' }}</div>
+            <div class="muted incentive-store-code">{{ store_meta.get(r.store.id, {}).get('mobile_code') or '—' }}</div>
           </td>
           <td>{{ r.grade }}</td>
           <td class="num">{{ r.commission_target }}</td>
