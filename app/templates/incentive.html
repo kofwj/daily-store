@@ -3,9 +3,10 @@
 {% block title %}月度考核{% endblock %}
 {% block body %}
 {% set scope_text = [city, area]|select|join(' · ') or '全部地市' %}
+{% set data_through_text = ('日报数据到 ' ~ data_through.isoformat()) if data_through else '本月还没有日报' %}
 {% call page_head(
     '月度考核',
-    '截至 ' ~ as_of ~ '。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。只列门店档案里配了移动编码的门店（V5 考核名单内的店除外）。'
+    data_through_text ~ '（统计口径截至 ' ~ as_of ~ '）。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。只列门店档案里配了移动编码的门店（V5 考核名单内的店除外）。'
 ) %}
   <form method="get" class="page-filters">
     <label class="filter">
@@ -52,6 +53,10 @@
       <p class="muted">满分 35%（100 分），保底 15%（40 分），每 1% 计 3 分；分子含 AI / 直降 / 顺差 / 2G / 迎回五类。{% if carry.updated_at %} 快照更新于 {{ carry.updated_at[:16] }}（日报新增后点「重算本月」刷新）。{% endif %}</p>
     </div>
     <div class="toolbar" style="margin:0">
+      {# 状态列已去掉：分母状态在「手机净销量」格子里写着，月份状态放标题栏看这一个徽标就够 #}
+      {% if not carry.locked and carry.rows and not carry.rows|rejectattr('state', 'equalto', 'CONFIRMED')|list %}
+      <span class="status carry-confirmed">本月已确认</span>
+      {% endif %}
       {% if not carry.locked %}
       <form method="post" action="{{ url_for('incentive_carry_action') }}" style="display:inline" onsubmit="return confirm('确认重算 {{ month_text }}？未锁月的已确认门店将退回草稿，已锁月不受影响。')">
         <input type="hidden" name="month" value="{{ month_text }}">
@@ -94,7 +99,7 @@
   <div id="incentiveShot" class="incentive-shot">
     <div class="shot-head">
       <div class="bulletin-shot-title">月度考核 · V5 搭载率考核（{{ month_text }}）</div>
-      <div class="bulletin-shot-date">截至 {{ as_of.isoformat() }}</div>
+      <div class="bulletin-shot-date">{{ data_through_text }}</div>
       <div class="shot-scope">{{ scope_text }} · 计分 {{ carry.kpi.total }} 家 · 满分 35%（100 分）/ 保底 15%（40 分），每 1% 计 3 分</div>
     </div>
   <div class="kpi-row" style="margin-top:12px">
@@ -119,7 +124,6 @@
           <th>手机净销量</th>
           <th>搭载率</th>
           <th>得分</th>
-          <th>状态</th>
           <th class="v5-ops">操作</th>
         </tr>
       </thead>
@@ -139,9 +143,6 @@
           <td>{% if r.denominator is not none %}{{ r.denominator }}{% if r.denominator == 0 and r.state != 'NO_DENOMINATOR' %} <span class="muted">（无手机成交）</span>{% endif %}{% else %}<span class="neg">未导入</span>{% endif %}</td>
           <td>{% if r.rate is not none %}{{ '%.1f%%'|format(r.rate * 100) }}{% else %}—{% endif %}</td>
           <td><strong>{% if r.score is not none %}{{ '%.1f'|format(r.score) }}{% else %}—{% endif %}</strong></td>
-          <td>
-            <span class="status carry-{{ r.state|lower }}">{{ r.state_label }}</span>
-          </td>
           <td class="v5-ops">
             <details class="v5-inline-details">
               <summary>分子明细</summary>

@@ -118,6 +118,7 @@ from .db_query import (  # noqa: F401
     dashboard_today,
     day_values,
     facts_in_range,
+    last_report_date,
     month_cum_through,
     prev_month_cum,
     range_metric_days,

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import date
-from typing import Any, Dict, Iterable, List, Sequence, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 from .db_core import (
     _now,
@@ -263,6 +263,38 @@ def stores_reported_in_range(
             [start.isoformat(), end.isoformat(), *params],
         )
     }
+
+
+def last_report_date(
+    conn: sqlite3.Connection,
+    store_ids: Iterable[int],
+    start: date,
+    end: date,
+) -> Optional[date]:
+    """区间内最后一次交日报的日期，也就是「数据实际到哪天」；一条都没有返回 None。
+
+    考核页抬头用它：日报当晚才填，白天看本月累计时今天通常是空的，
+    抬头写今天会让人以为今天的数已经进来了。
+    """
+    if end < start:
+        return None
+    clause, params = sql_in("store_id", list(store_ids))
+    if clause == "1=0":
+        return None
+    row = conn.execute(
+        f"""
+        SELECT MAX(biz_date) AS d FROM daily_reports
+        WHERE biz_date>=? AND biz_date<=? AND {clause}
+        """,
+        [start.isoformat(), end.isoformat(), *params],
+    ).fetchone()
+    raw = ((row["d"] if row is not None else "") or "").strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 def stores_reported_in_month(

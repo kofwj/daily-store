@@ -260,3 +260,44 @@ def test_v5_store_without_mobile_code_stays_in_assessment(tmp_db, admin_client):
     page = admin_client.get("/incentive").get_data(as_text=True)
     assert "示例市丙路vivo体验店" in page
     assert "无移动编码" in page
+
+
+def test_incentive_head_shows_data_through_last_report(tmp_db, admin_client):
+    """抬头写「日报数据到 X」而不是写今天：日报当晚才填，白天今天通常还是空的。"""
+    from datetime import timedelta
+
+    from app import db as _db
+
+    today = _db.today_local()
+    yesterday = today - timedelta(days=1)
+    with _db.get_db() as conn:
+        sid = int(conn.execute("SELECT id FROM stores WHERE code='store-alpha'").fetchone()["id"])
+        uid = int(conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()["id"])
+        assert _db.last_report_date(conn, [sid], today.replace(day=1), today) is None
+        _db.save_daily(
+            conn,
+            store_id=sid,
+            biz_date=yesterday if yesterday >= today.replace(day=1) else today,
+            user_id=uid,
+            values={"ai_contract": 1},
+            note="",
+        )
+        expected = _db.last_report_date(conn, [sid], today.replace(day=1), today)
+    assert expected is not None
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert f"日报数据到 {expected.isoformat()}" in page
+
+
+def test_carry_table_drops_state_column(tmp_db, admin_client):
+    """状态列去掉：分母状态在「手机净销量」格子里，月份状态看标题栏徽标。"""
+    from app import db as _db
+
+    with _db.get_db() as conn:
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='MAIN_STORE', v5_from_month='2026-11' "
+            "WHERE code='store-alpha'"
+        )
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert "V5 搭载率考核" in page
+    assert "待导入分母" not in page
+    assert "<th>状态</th>" not in page

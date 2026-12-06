@@ -397,6 +397,10 @@ def register_admin(app) -> None:
                 else visible_stores
             )
             mobile_codes = {int(s["id"]): (s["mobile_code"] or "").strip() for s in visible_stores}
+            # 抬头写「数据到哪天」，不是写今天：日报当晚才填，白天今天通常还是空的
+            data_through = db.last_report_date(
+                conn, [int(s["id"]) for s in visible_stores], month, as_of
+            )
             rows = []
             totals = {
                 "store_reward": 0,
@@ -427,6 +431,7 @@ def register_admin(app) -> None:
                 month_text=month_text,
                 as_of=as_of,
                 invoice_month=invoice_month,
+                data_through=data_through,
                 carry=carry,
                 rows=rows,
                 totals=totals,
