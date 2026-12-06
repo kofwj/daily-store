@@ -358,16 +358,10 @@ def register_admin(app) -> None:
         city = (request.args.get("city") or "").strip()
         area = (request.args.get("area") or "").strip()
         with db.get_db() as conn:
-            stores = accessible_stores(conn)
+            all_stores = accessible_stores(conn)
             # 考核只看门店档案里配了移动编码的移动接入店：编码在「设置 · 门店档案」补，
             # 补完这家店自动回到考核表（和通报表同一口径；导出底稿仍含全部门店）。
-            # V5 考核名单里的店例外放行：挂靠小店本来就没有独立编码，而且「确认本月 / 锁月」
-            # 后端是按全部 v5_scheme='V5' 门店校验的，页面藏起来只会让报错点名一家看不见的店。
-            stores = [
-                s
-                for s in stores
-                if (s["mobile_code"] or "").strip() or (s["v5_scheme"] or "") == "V5"
-            ]
+            stores = [s for s in all_stores if (s["mobile_code"] or "").strip()]
             # 若已启用 V5/LEGACY_TAIZHOU 分流，考核页整体排除 v5_scheme='NONE'（圆融、加盟等）
             has_schemes = any(
                 (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") in ("V5", "LEGACY_TAIZHOU")
@@ -386,6 +380,20 @@ def register_admin(app) -> None:
                 uid=g.user["id"],
                 only_store_ids=[s["id"] for s in scoped_stores],
             )
+            # 名单里没配移动编码的店按口径不显示（和通报表一致），页面点名提示，补编码即回来
+            hidden_v5_names = [
+                (s["short_name"] or s["name"])
+                for s in filter_stores(
+                    [
+                        s
+                        for s in all_stores
+                        if not (s["mobile_code"] or "").strip()
+                        and (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") == "V5"
+                    ],
+                    city,
+                    area,
+                )
+            ]
             visible_stores = (
                 [s for s in scoped_stores if (s["v5_scheme"] or "NONE") != "NONE"]
                 if (carry["active"] and has_schemes)
@@ -432,6 +440,7 @@ def register_admin(app) -> None:
                 as_of=as_of,
                 invoice_month=invoice_month,
                 data_through=data_through,
+                hidden_v5_names=hidden_v5_names,
                 carry=carry,
                 rows=rows,
                 totals=totals,

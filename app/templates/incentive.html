@@ -6,7 +6,7 @@
 {% set data_through_text = ('日报数据到 ' ~ data_through.isoformat()) if data_through else '本月还没有日报' %}
 {% call page_head(
     '月度考核',
-    data_through_text ~ '（统计口径截至 ' ~ as_of ~ '）。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。只列门店档案里配了移动编码的门店（V5 考核名单内的店除外）。'
+    data_through_text ~ '（统计口径截至 ' ~ as_of ~ '）。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。只列门店档案里配了移动编码的门店。'
 ) %}
   <form method="get" class="page-filters">
     <label class="filter">
@@ -44,6 +44,10 @@
 {% if not store_count %}
 <p class="muted">当前筛选下没有可考核门店。门店档案里没配移动编码的店不进考核，去「设置 · 门店档案」补编码后自动回到本页。</p>
 {% endif %}
+{% if hidden_v5_names %}
+<p class="muted">V5 名单里还有 {{ hidden_v5_names|length }} 家没配移动编码，按口径不在本页显示：{{ hidden_v5_names|join('、') }}。去 <a href="{{ url_for('settings', tab='stores') }}">设置 · 门店档案</a> 补上编码就会自动出现（「确认本月 / 锁月」校验的是完整 V5 名单，会点到这几家）。</p>
+{% endif %}
+
 
 {% if carry.active %}
 <div class="card">
@@ -246,7 +250,7 @@
     <h2>结算底稿预览</h2>
     <a class="btn ghost" href="{{ url_for('incentive_xlsx', month=month.strftime('%Y-%m')) }}">导出 Excel</a>
   </div>
-  <p class="muted">AI、奖惩、垫资是 {{ month.strftime('%Y-%m') }}；开票/房补是 {{ invoice_month.strftime('%Y-%m') }}。没配移动编码的门店不在本页列示（V5 考核名单内的店除外），导出底稿仍含全部门店。</p>
+  <p class="muted">AI、奖惩、垫资是 {{ month.strftime('%Y-%m') }}；开票/房补是 {{ invoice_month.strftime('%Y-%m') }}。没配移动编码的门店不在本页列示，导出底稿仍含全部门店。</p>
   <div class="table-scroll" role="region" aria-label="结算底稿预览">
     <table class="data board-table">
       <thead>

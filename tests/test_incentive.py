@@ -243,12 +243,8 @@ def test_copy_image_button_only_when_carry_rows(tmp_db, admin_client):
     assert "结算底稿预览" in page
 
 
-def test_v5_store_without_mobile_code_stays_in_assessment(tmp_db, admin_client):
-    """V5 考核名单内的店即使没配移动编码也留在考核页。
-
-    挂靠小店本就没有独立编码，且「确认本月 / 锁月」后端按全部 v5_scheme='V5' 门店校验，
-    页面藏起来只会让报错点名一家看不见的店。
-    """
+def test_v5_store_without_mobile_code_is_hidden_and_named(tmp_db, admin_client):
+    """没配移动编码就不显示——V5 名单里的店也一样；页面点名提示去哪补，补上就回来。"""
     from app import db as _db
 
     with _db.get_db() as conn:
@@ -258,8 +254,15 @@ def test_v5_store_without_mobile_code_stays_in_assessment(tmp_db, admin_client):
             "WHERE code='store-gamma'"
         )
     page = admin_client.get("/incentive").get_data(as_text=True)
-    assert "示例市丙路vivo体验店" in page
-    assert "无移动编码" in page
+    # 表格里不出现，但提示里点名，让你知道该去补哪家
+    assert "示例市丙路vivo体验店" not in page
+    assert "示例丙店" in page
+    assert "没配移动编码" in page
+    # 补上编码就自动出现
+    with _db.get_db() as conn:
+        conn.execute("UPDATE stores SET mobile_code='10000007' WHERE code='store-gamma'")
+    page2 = admin_client.get("/incentive").get_data(as_text=True)
+    assert "示例市丙路vivo体验店" in page2
 
 
 def test_incentive_head_shows_data_through_last_report(tmp_db, admin_client):
