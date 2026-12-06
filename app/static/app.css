@@ -2285,3 +2285,13 @@ table.v5-carry-table th { white-space: nowrap; }
 .v5-pop-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
 .v5-pop-form input { font-size: 12px; padding: 4px 6px; }
 .v5-pop-form button { font-size: 12px; padding: 4px 10px; height: 28px; }
+
+/* 月度考核页：整页可截图通报（和通报表/服务通报同一套 shot.js）
+ * 拍图时给容器挂 .shot-capture，把内部横向滚动的表撑开，宽表才整张进图。 */
+.incentive-shot { background: var(--paper); padding: 14px 14px 6px; border-radius: var(--radius-sm); }
+.incentive-shot .shot-head { border-bottom: 2px solid var(--ink); padding-bottom: 10px; margin-bottom: 14px; }
+.incentive-shot .shot-head .bulletin-shot-title { margin: 0 0 3px; }
+.incentive-shot .shot-head .bulletin-shot-date { margin: 0; }
+.incentive-shot .shot-scope { font-size: 12px; color: var(--muted); margin-top: 4px; }
+#incentiveShot.shot-capture .table-scroll { overflow: visible; max-width: none; }
+.incentive-store-code { font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }

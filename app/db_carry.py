@@ -1029,10 +1029,41 @@ def _tier_label(rate: Optional[float], state: str) -> str:
         return "待结算单"
     return "跳档（档5/档6 100/90）" if rate >= AI_ATTACH_JUMP_RATE else "基准价（档5/档6 60/50）"
 
+
+def _empty_carry_view(active: bool, score_from: str, total: int) -> Dict[str, Any]:
+    """没有可考核 V5 门店时的空视图（口径与正常返回一致，模板不用分支）。"""
+    return {
+        "active": active,
+        "score_from": score_from,
+        "seed_configured": v5_seed_configured(),
+        "locked": False,
+        "updated_at": "",
+        "rows": [],
+        "by_store_id": {},
+        "kpi": {
+            "total": total,
+            "scored": 0,
+            "avg_score": None,
+            "full_count": 0,
+            "low_count": 0,
+            "missing_denom": 0,
+        },
+    }
+
+
 def get_month_carry_view(
-    conn: sqlite3.Connection, month: str, *, auto_build: bool = True, uid: Optional[int] = None
+    conn: sqlite3.Connection,
+    month: str,
+    *,
+    auto_build: bool = True,
+    uid: Optional[int] = None,
+    only_store_ids: Optional[Iterable[int]] = None,
 ) -> Dict[str, Any]:
-    """供 /incentive 与 incentive.xlsx 读取 V5 搭载率考核数据。"""
+    """供 /incentive 与 incentive.xlsx 读取 V5 搭载率考核数据。
+
+    only_store_ids 传了就只算这些门店（考核页按移动编码 / 地市 / 区域经理筛选时用），
+    KPI 分母跟着收窄；不传还是全部 V5 门店，其它调用方行为不变。
+    """
     score_from = v5_score_from(conn)
     active_v5 = month >= score_from
     v5_stores = conn.execute(
@@ -1046,30 +1077,21 @@ def get_month_carry_view(
     # 本月只要有过流水入库，没卖到手机的店一律按 0 台（见 has_any_import 的说明）
     month_imported = has_any_import(conn, month)
     if not active_v5 or not v5_stores:
-        return {
-            "active": active_v5,
-            "score_from": score_from,
-            "seed_configured": v5_seed_configured(),
-            "locked": False,
-            "rows": [],
-            "by_store_id": {},
-            "kpi": {
-                "total": len(v5_stores),
-                "scored": 0,
-                "avg_score": None,
-                "full_count": 0,
-                "low_count": 0,
-                "missing_denom": 0,
-            },
-        }
-
+        return _empty_carry_view(active_v5, score_from, len(v5_stores))
     # 如果本月还没有任何快照且未锁定且不是未来月，自动构建草稿
+    # （构建按全部 V5 门店算，筛选收窄放在构建之后，免得筛选把草稿反复重建）
     if auto_build and not is_month_locked(conn, month):
         existing_cnt = conn.execute(
             "SELECT COUNT(*) FROM store_month_carry WHERE month=?", (month,)
         ).fetchone()[0]
         if existing_cnt < len(v5_stores):
             build_month_carry(conn, month, uid=uid)
+
+    if only_store_ids is not None:
+        keep = {int(x) for x in only_store_ids}
+        v5_stores = [s for s in v5_stores if int(s["id"]) in keep]
+        if not v5_stores:
+            return _empty_carry_view(active_v5, score_from, 0)
 
     carry_rows = {
         int(r["store_id"]): dict(r)

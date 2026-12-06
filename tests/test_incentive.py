@@ -187,3 +187,76 @@ def test_without_advisor_uses_gt_zero_not_ai_pass():
     row = judge_without_advisor(50, 50, rules)
     assert row["store_reward"] == DEFAULTS["reward_no_advisor"]
 
+
+
+def test_incentive_hides_stores_without_mobile_code(tmp_db, admin_client):
+    """考核只列门店档案里配了移动编码的移动接入店；补上编码就自动回到考核里。"""
+    from app import db as _db
+
+    c = admin_client
+    page = c.get("/incentive").get_data(as_text=True)
+    # 示例丙店（store-gamma）没配移动编码 → 不进考核；甲店有编码 → 在，且页面上带编码
+    assert "示例市丙路vivo体验店" not in page
+    assert "示例市甲街vivo体验店" in page
+    assert "10000001" in page
+    # 地市下拉也按同一口径，没编码的店不会把地市塞进来
+    with _db.get_db() as conn:
+        conn.execute("UPDATE stores SET mobile_code='10000007' WHERE code='store-gamma'")
+    page2 = c.get("/incentive").get_data(as_text=True)
+    assert "示例市丙路vivo体验店" in page2
+    assert "10000007" in page2
+
+
+def test_incentive_filters_by_city(tmp_db, admin_client):
+    """考核页能按地市筛选（和通报表一样的筛选条）。"""
+    c = admin_client
+    page = c.get("/incentive?city=邻市").get_data(as_text=True)
+    assert "邻市戊路vivo体验店" in page
+    assert "示例市甲街vivo体验店" not in page
+
+
+def test_carry_view_only_store_ids_narrows_kpi(tmp_db):
+    """搭载率表按门店范围收窄时 KPI 分母跟着收窄，不是只把行藏起来。"""
+    from app import db as _db
+    from app import db_carry
+
+    with _db.get_db() as conn:
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='MAIN_STORE', v5_from_month='2026-11' "
+            "WHERE code='store-alpha'"
+        )
+        sid = int(conn.execute("SELECT id FROM stores WHERE code='store-alpha'").fetchone()["id"])
+        full = db_carry.get_month_carry_view(conn, "2026-11")
+        assert full["kpi"]["total"] == 1
+        narrowed = db_carry.get_month_carry_view(conn, "2026-11", only_store_ids=[sid + 999])
+        assert narrowed["rows"] == []
+        assert narrowed["by_store_id"] == {}
+        assert narrowed["kpi"]["total"] == 0
+
+
+def test_copy_image_button_only_when_carry_rows(tmp_db, admin_client):
+    """复制图片只截搭载率表：没有 V5 计分门店时不出按钮，页面上也不放截图区。"""
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert 'id="btnCopyShot"' not in page
+    assert 'id="incentiveShot"' not in page
+    # 结算底稿和奖罚判定照常在页面上，只是不进图
+    assert "结算底稿预览" in page
+
+
+def test_v5_store_without_mobile_code_stays_in_assessment(tmp_db, admin_client):
+    """V5 考核名单内的店即使没配移动编码也留在考核页。
+
+    挂靠小店本就没有独立编码，且「确认本月 / 锁月」后端按全部 v5_scheme='V5' 门店校验，
+    页面藏起来只会让报错点名一家看不见的店。
+    """
+    from app import db as _db
+
+    with _db.get_db() as conn:
+        # 示例丙店（store-gamma）没配移动编码，把它划进 V5 名单
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='AFFILIATED_STORE', v5_from_month='2026-11' "
+            "WHERE code='store-gamma'"
+        )
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert "示例市丙路vivo体验店" in page
+    assert "无移动编码" in page

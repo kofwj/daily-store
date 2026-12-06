@@ -15,6 +15,8 @@
  *   fitContent 可选 true：容器比内容窄时（手机上贴宽表），截图前按内容撑宽容器、拍完还原，
  *              免得 html2canvas 只画容器那么大、把表右边裁掉
  *   hideSelectors 可选 [选择器]：截图前把这些元素藏起来（display:none），拍完还原原样
+ *   captureClass 可选 class 名：截图期间加到 sourceId 容器上，拍完去掉
+ *              （页面用它把容器里横向滚动的 .table-scroll 撑开，宽表才整张进图）
  * 然后调用 shotCopyImage() / shotDownloadImage()。
  */
 (function () {
@@ -149,11 +151,23 @@
     });
   }
 
+  // 截图期间给容器加一个 class（页面用它把内部横向滚动的表撑开），拍完去掉。
+  // 例：#incentiveShot.shot-capture .table-scroll { overflow: visible }，否则宽表只截到
+  // 滚动区里看得见的那一段。
+  function setCaptureClass(on) {
+    var cls = cfg().captureClass;
+    if (!cls) return;
+    var el = document.getElementById(cfg().sourceId || '');
+    if (!el) return;
+    if (on) el.classList.add(cls); else el.classList.remove(cls);
+  }
+
   function makeShot() {
     hint('正在生成图片…');
     swapPlainCells(true);
     hideEls(true);
-    function putBack() { swapPlainCells(false); hideEls(false); }
+    setCaptureClass(true);
+    function putBack() { swapPlainCells(false); hideEls(false); setCaptureClass(false); }
     return renderShot().then(function (canvas) {
       return canvasToBlob(canvas).then(function (blob) {
         // 预览用 data URL：部分环境里 blob: 地址会失效导致预览 0×0 不显示

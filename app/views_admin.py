@@ -22,6 +22,7 @@ from .helpers import (
     advisor_score_open,
     build_diff,
     deal_diff,
+    filter_stores,
     incentive_rules,
     login_required,
     named_advisor,
@@ -33,6 +34,7 @@ from .helpers import (
     request_scope,
     review_preset_key,
     review_template_setting,
+    scope_options,
     store_forecasts,
     values_for_broadcast,
     xlsx_bytes,
@@ -353,24 +355,48 @@ def register_admin(app) -> None:
 
         month, as_of = _incentive_month()
         month_text = month.strftime("%Y-%m")
+        city = (request.args.get("city") or "").strip()
+        area = (request.args.get("area") or "").strip()
         with db.get_db() as conn:
             stores = accessible_stores(conn)
-            carry = db_carry.get_month_carry_view(conn, month_text, uid=g.user["id"])
-            # 若已启用 V5/LEGACY_TAIZHOU 分流，考核页与导出整体排除 v5_scheme='NONE'（圆融、加盟等）
+            # 考核只看门店档案里配了移动编码的移动接入店：编码在「设置 · 门店档案」补，
+            # 补完这家店自动回到考核表（和通报表同一口径；导出底稿仍含全部门店）。
+            # V5 考核名单里的店例外放行：挂靠小店本来就没有独立编码，而且「确认本月 / 锁月」
+            # 后端是按全部 v5_scheme='V5' 门店校验的，页面藏起来只会让报错点名一家看不见的店。
+            stores = [
+                s
+                for s in stores
+                if (s["mobile_code"] or "").strip() or (s["v5_scheme"] or "") == "V5"
+            ]
+            # 若已启用 V5/LEGACY_TAIZHOU 分流，考核页整体排除 v5_scheme='NONE'（圆融、加盟等）
             has_schemes = any(
                 (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") in ("V5", "LEGACY_TAIZHOU")
                 for s in stores
             )
+            cities, areas = scope_options(stores)
+            if city and city not in cities:
+                city = ""
+            if area and area not in areas:
+                area = ""
+            scoped_stores = filter_stores(stores, city, area)
+            # 搭载率表按同一口径收窄：没编码的店不进考核，KPI 分母跟着变
+            carry = db_carry.get_month_carry_view(
+                conn,
+                month_text,
+                uid=g.user["id"],
+                only_store_ids=[s["id"] for s in scoped_stores],
+            )
             visible_stores = (
-                [s for s in stores if (s["v5_scheme"] or "NONE") != "NONE"]
+                [s for s in scoped_stores if (s["v5_scheme"] or "NONE") != "NONE"]
                 if (carry["active"] and has_schemes)
-                else stores
+                else scoped_stores
             )
             legacy_stores = (
                 [s for s in visible_stores if (s["v5_scheme"] or "NONE") == "LEGACY_TAIZHOU"]
                 if (carry["active"] and has_schemes and any((s["v5_scheme"] or "") == "LEGACY_TAIZHOU" for s in visible_stores))
                 else visible_stores
             )
+            mobile_codes = {int(s["id"]): (s["mobile_code"] or "").strip() for s in visible_stores}
             rows = []
             totals = {
                 "store_reward": 0,
@@ -405,6 +431,12 @@ def register_admin(app) -> None:
                 rows=rows,
                 totals=totals,
                 settle_groups=settle_groups,
+                city=city,
+                area=area,
+                cities=cities,
+                areas=areas,
+                mobile_codes=mobile_codes,
+                store_count=len(visible_stores),
             )
 
     @app.route("/incentive.xlsx")

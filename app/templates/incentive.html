@@ -2,15 +2,36 @@
 {% from "_page_head.html" import page_head %}
 {% block title %}月度考核{% endblock %}
 {% block body %}
+{% set scope_text = [city, area]|select|join(' · ') or '全部地市' %}
 {% call page_head(
     '月度考核',
-    '截至 ' ~ as_of ~ '。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。'
+    '截至 ' ~ as_of ~ '。考核、垫资按本月；酬金开票按上月（' ~ invoice_month.strftime('%Y-%m') ~ '）。只列门店档案里配了移动编码的门店（V5 考核名单内的店除外）。'
 ) %}
   <form method="get" class="page-filters">
     <label class="filter">
       <span>月份</span>
       <input type="month" name="month" value="{{ month.strftime('%Y-%m') }}" onchange="this.form.submit()">
     </label>
+    <label class="filter">
+      <span>地市</span>
+      <select name="city" onchange="this.form.submit()">
+        <option value="">全部</option>
+        {% for c in cities %}
+        <option value="{{ c }}" {% if c == city %}selected{% endif %}>{{ c }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% if areas %}
+    <label class="filter">
+      <span>区域经理</span>
+      <select name="area" onchange="this.form.submit()">
+        <option value="">全部</option>
+        {% for a in areas %}
+        <option value="{{ a }}" {% if a == area %}selected{% endif %}>{{ a }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
     {% if carry.active %}
     <a class="btn" href="{{ url_for('incentive_sales_page', month=month_text) }}">导入交易流水</a>
     {% endif %}
@@ -18,6 +39,10 @@
     <a class="btn ghost" href="{{ url_for('invoice_zip', month=invoice_month.strftime('%Y-%m')) }}">导出上月开票</a>
   </form>
 {% endcall %}
+
+{% if not store_count %}
+<p class="muted">当前筛选下没有可考核门店。门店档案里没配移动编码的店不进考核，去「设置 · 门店档案」补编码后自动回到本页。</p>
+{% endif %}
 
 {% if carry.active %}
 <div class="card">
@@ -55,12 +80,23 @@
         </form>
       </details>
       {% endif %}
+      {% if carry.rows %}
+      <button type="button" id="btnCopyShot" onclick="shotCopyImage()">复制图片</button>
+      <button type="button" id="btnDownShot" class="ghost" onclick="shotDownloadImage()">下载图片</button>
+      <span class="chip" id="copyHint">只截这张表</span>
+      {% endif %}
     </div>
   </div>
 
   {% if not carry.seed_configured %}
   <div class="flash warn" style="margin-top:12px">V5 名单未配置（缺少 <code>app/stores_v5_seed.py</code>），当前无 V5 计分门店。</div>
   {% elif carry.rows %}
+  <div id="incentiveShot" class="incentive-shot">
+    <div class="shot-head">
+      <div class="bulletin-shot-title">月度考核 · V5 搭载率考核（{{ month_text }}）</div>
+      <div class="bulletin-shot-date">截至 {{ as_of.isoformat() }}</div>
+      <div class="shot-scope">{{ scope_text }} · 计分 {{ carry.kpi.total }} 家 · 满分 35%（100 分）/ 保底 15%（40 分），每 1% 计 3 分</div>
+    </div>
   <div class="kpi-row" style="margin-top:12px">
     <div class="kpi"><div class="muted">已计分</div><div class="kpi-num">{{ carry.kpi.scored }} / {{ carry.kpi.total }}</div></div>
     <div class="kpi"><div class="muted">平均得分</div><div class="kpi-num">{{ '%.1f'|format(carry.kpi.avg_score) if carry.kpi.avg_score is not none else '—' }}</div></div>
@@ -84,13 +120,16 @@
           <th>搭载率</th>
           <th>得分</th>
           <th>状态</th>
-          <th>操作</th>
+          <th class="v5-ops">操作</th>
         </tr>
       </thead>
       <tbody>
         {% for r in carry.rows %}
         <tr>
-          <td><strong>{{ r.name }}</strong></td>
+          <td>
+            <strong>{{ r.name }}</strong>
+            <div class="muted incentive-store-code">{{ mobile_codes.get(r.store_id) or '无移动编码' }}</div>
+          </td>
           <td>{{ r.n_ai }}</td>
           <td>{{ r.n_cut }}</td>
           <td>{{ r.n_rebate }}</td>
@@ -140,8 +179,9 @@
       </tbody>
     </table>
   </div>
+  </div>
   {% else %}
-  <p class="muted" style="margin-top:8px">当前账号下无 V5 计分门店。</p>
+  <p class="muted" style="margin-top:8px">当前筛选下无 V5 计分门店。</p>
   {% endif %}
 </div>
 {% endif %}
@@ -176,6 +216,7 @@
           <td>
             {{ row.name }}
             <div class="muted">店长 {{ row.store_manager or '—' }}</div>
+            <div class="muted incentive-store-code">{{ mobile_codes.get(row.store_id) or '无移动编码' }}</div>
           </td>
           <td>
             {{ row.scheme }}
@@ -204,7 +245,7 @@
     <h2>结算底稿预览</h2>
     <a class="btn ghost" href="{{ url_for('incentive_xlsx', month=month.strftime('%Y-%m')) }}">导出 Excel</a>
   </div>
-  <p class="muted">AI、奖惩、垫资是 {{ month.strftime('%Y-%m') }}；开票/房补是 {{ invoice_month.strftime('%Y-%m') }}。</p>
+  <p class="muted">AI、奖惩、垫资是 {{ month.strftime('%Y-%m') }}；开票/房补是 {{ invoice_month.strftime('%Y-%m') }}。没配移动编码的门店不在本页列示（V5 考核名单内的店除外），导出底稿仍含全部门店。</p>
   <div class="table-scroll" role="region" aria-label="结算底稿预览">
     <table class="data board-table">
       <thead>
@@ -234,7 +275,10 @@
           {% if loop.first %}
           <td rowspan="{{ grp.stores|length }}">{{ grp.manager }}</td>
           {% endif %}
-          <td class="left">{{ r.store.name }}{% if not r.reported %} <span class="miss-tag">未交</span>{% endif %}</td>
+          <td class="left">
+            {{ r.store.name }}{% if not r.reported %} <span class="miss-tag">未交</span>{% endif %}
+            <div class="muted incentive-store-code">{{ mobile_codes.get(r.store.id) or '无移动编码' }}</div>
+          </td>
           <td>{{ r.grade }}</td>
           <td class="num">{{ r.commission_target }}</td>
           <td class="num">{{ r.ai_target }}</td>
@@ -266,4 +310,28 @@
     </table>
   </div>
 </div>
+
+<div class="card" id="shotPreviewCard" hidden>
+  <h2>图片预览</h2>
+  <img id="shotPreview" class="shot-preview" alt="月度考核图">
+</div>
+<script src="{{ url_for('static', filename='html2canvas.min.js') }}"></script>
+<script src="{{ url_for('static', filename='shot.js') }}?v={{ app_version }}"></script>
+<script>
+  // 「复制图片 / 下载图片」：只截 V5 搭载率考核这一张表（含标题、KPI、表头），奖罚判定和结算底稿不进图
+  window.__shotSetup = {
+    sourceId: 'incentiveShot',
+    fileName: '月度考核_{{ month_text }}.png',
+    hintId: 'copyHint',
+    buttonIds: ['btnCopyShot', 'btnDownShot'],
+    previewId: 'shotPreview',
+    previewCardId: 'shotPreviewCard',
+    // 手机上表比屏幕宽：拍前把容器按内容撑开，省得右边被裁
+    fitContent: true,
+    // 拍图时把容器里横向滚动的表展开，否则只截到滚动区里看得见的那段
+    captureClass: 'shot-capture',
+    // 操作列（分子明细/分母来源）属于页面操作，不放进通报图
+    hideSelectors: ['.v5-ops'],
+  };
+</script>
 {% endblock %}
