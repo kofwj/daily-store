@@ -3,6 +3,8 @@
 {% block title %}月度考核{% endblock %}
 {% block body %}
 {% set scope_text = [city, area]|select|join(' · ') or '全部地市' %}
+{% set city_label = city.replace('市', '') if city else '全部' %}
+{% set perf_title = city_label ~ '地市店长运营商绩效考核数据（' ~ month_text ~ '）' %}
 {% set data_through_text = ('日报数据到 ' ~ data_through.isoformat()) if data_through else '本月还没有日报' %}
 {% call page_head(
     '月度考核',
@@ -56,7 +58,7 @@
 <div class="card">
   <div class="board-rank-head">
     <div>
-      <h2>V5 搭载率考核（{{ month_text }}）</h2>
+      <h2>{{ perf_title }}</h2>
       <p class="muted">满分 35%（100 分），保底 15%（40 分），每 1% 计 3 分；分子含 AI / 直降 / 顺差 / 2G / 迎回五类。{% if carry.updated_at %} 快照更新于 {{ carry.updated_at[:16] }}（日报新增后点「重算本月」刷新）。{% endif %}</p>
     </div>
     <div class="toolbar" style="margin:0">
@@ -105,7 +107,7 @@
   {% elif carry.rows %}
   <div id="incentiveShot" class="incentive-shot">
     <div class="shot-head">
-      <div class="bulletin-shot-title">月度考核 · V5 搭载率考核（{{ month_text }}）</div>
+      <div class="bulletin-shot-title">{{ perf_title }}</div>
       <div class="bulletin-shot-date">{{ data_through_text }}</div>
       <div class="shot-scope">{{ scope_text }} · 计分 {{ carry.kpi.total }} 家 · 满分 35%（100 分）/ 保底 15%（40 分），每 1% 计 3 分</div>
     </div>
@@ -114,7 +116,6 @@
     <div class="kpi"><div class="muted">平均得分</div><div class="kpi-num">{{ '%.1f'|format(carry.kpi.avg_score) if carry.kpi.avg_score is not none else '—' }}</div></div>
     <div class="kpi"><div class="muted">满分店数</div><div class="kpi-num">{{ carry.kpi.full_count }}</div></div>
     <div class="kpi"><div class="muted">低于 15%</div><div class="kpi-num">{{ carry.kpi.low_count }}</div></div>
-    <div class="kpi"><div class="muted">分母未导入</div><div class="kpi-num">{{ carry.kpi.missing_denom }}</div></div>
   </div>
 
   <div class="table-scroll" role="region" aria-label="V5 搭载率考核明细">

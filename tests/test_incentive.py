@@ -301,7 +301,7 @@ def test_carry_table_drops_state_column(tmp_db, admin_client):
             "WHERE code='store-alpha'"
         )
     page = admin_client.get("/incentive").get_data(as_text=True)
-    assert "V5 搭载率考核" in page
+    assert "地市店长运营商绩效考核数据" in page
     assert "待导入分母" not in page
     assert "<th>状态</th>" not in page
 

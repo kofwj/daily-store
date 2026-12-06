@@ -239,7 +239,7 @@ def test_incentive_sales_web_and_xlsx_v5_columns(tmp_db, admin_client):
     assert "已导入 nov20.xlsx" in resp.get_data(as_text=True)
 
     page = admin_client.get("/incentive?month=2026-11").get_data(as_text=True)
-    assert "V5 搭载率考核" in page
+    assert "地市店长运营商绩效考核数据" in page
     assert "33.3%" in page
     assert "94.9" in page
 
