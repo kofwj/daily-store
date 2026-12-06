@@ -47,6 +47,9 @@
 {% if hidden_v5_names %}
 <p class="muted">V5 名单里还有 {{ hidden_v5_names|length }} 家没配移动编码，按口径不在本页显示：{{ hidden_v5_names|join('、') }}。去 <a href="{{ url_for('settings', tab='stores') }}">设置 · 门店档案</a> 补上编码就会自动出现（「确认本月 / 锁月」校验的是完整 V5 名单，会点到这几家）。</p>
 {% endif %}
+{% if hidden_scheme_names %}
+<p class="muted">这些店有移动编码，但不在 V5 考核名单里，本页不考核（搭载率表和结算底稿都不列）：{{ hidden_scheme_names|join('、') }}。要纳入考核，把门店 code 加进服务器上的 <code>app/stores_v5_seed.py</code> 名单。</p>
+{% endif %}
 
 
 {% if carry.active %}

@@ -2303,3 +2303,8 @@ table.v5-carry-table th.store-name,
 table.v5-carry-table td.store-name { text-align: left; }
 table.v5-carry-table td.store-name { font-weight: 700; }
 table.v5-carry-table td.incentive-store-code { text-align: center; }
+/* 考核数字一律居中（原来 .data 默认右对齐，首列左对齐）；门店名称仍左对齐 */
+table.v5-carry-table th,
+table.v5-carry-table td,
+table.v5-carry-table th:first-child,
+table.v5-carry-table td:first-child { text-align: center; }

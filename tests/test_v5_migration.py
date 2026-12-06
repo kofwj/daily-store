@@ -36,7 +36,7 @@ def test_sample_seed_safe(tmp_db):
 
 
 def test_scheme_backfill(tmp_path, monkeypatch):
-    """10 主力 + 3 挂靠 = V5；圆融 = NONE；泰州 10 家 = LEGACY_TAIZHOU；示例店不被改动。"""
+    """12 主力 + 3 挂靠 = V5；圆融 = NONE；泰州 10 家 = LEGACY_TAIZHOU；示例店不被改动。"""
     monkeypatch.setenv("STORE_DAILY_SAMPLE_SEED", "0")
     db_file = tmp_path / "real_like.db"
     monkeypatch.setattr(db_core, "DB_PATH", db_file)
@@ -54,7 +54,7 @@ def test_scheme_backfill(tmp_path, monkeypatch):
         v5_aff = [k for k, v in by_code.items() if v["v5_scheme"] == "V5" and v["v5_category"] == "AFFILIATED_STORE"]
         taizhou = [k for k, v in by_code.items() if v["v5_scheme"] == "LEGACY_TAIZHOU"]
 
-        assert len(v5_main) == 10
+        assert len(v5_main) == 12
         assert len(v5_aff) == 3
         assert len(taizhou) == 10
         # 圆融标记 NONE + TELECOM_STORE

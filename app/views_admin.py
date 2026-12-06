@@ -394,6 +394,24 @@ def register_admin(app) -> None:
                     area,
                 )
             ]
+            # 有移动编码、但不在 V5 / 泰州名单里的店：本页不考核，点名说明，免得以为漏了
+            hidden_scheme_names = (
+                [
+                    (s["short_name"] or s["name"])
+                    for s in filter_stores(
+                        [
+                            s
+                            for s in all_stores
+                            if (s["mobile_code"] or "").strip()
+                            and (s["v5_scheme"] if "v5_scheme" in s.keys() else "NONE") == "NONE"
+                        ],
+                        city,
+                        area,
+                    )
+                ]
+                if has_schemes
+                else []
+            )
             visible_stores = (
                 [s for s in scoped_stores if (s["v5_scheme"] or "NONE") != "NONE"]
                 if (carry["active"] and has_schemes)
@@ -417,6 +435,14 @@ def register_admin(app) -> None:
                 }
                 for s in visible_stores
             }
+            # 搭载率表按区域经理排序（同一经理内保持门店档案顺序，没填经理的排最后）
+            store_order = {int(s["id"]): i for i, s in enumerate(visible_stores)}
+
+            def _carry_sort_key(row):
+                manager = (store_meta.get(int(row["store_id"])) or {}).get("area_manager") or "—"
+                return (manager == "—", manager, store_order.get(int(row["store_id"]), 9999))
+
+            carry["rows"].sort(key=_carry_sort_key)
             # 抬头写「数据到哪天」，不是写今天：日报当晚才填，白天今天通常还是空的
             data_through = db.last_report_date(
                 conn, [int(s["id"]) for s in visible_stores], month, as_of
@@ -451,6 +477,7 @@ def register_admin(app) -> None:
                 month_text=month_text,
                 as_of=as_of,
                 invoice_month=invoice_month,
+                hidden_scheme_names=hidden_scheme_names,
                 data_through=data_through,
                 hidden_v5_names=hidden_v5_names,
                 carry=carry,

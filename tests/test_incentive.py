@@ -322,3 +322,43 @@ def test_carry_table_mirrors_bulletin_profile_columns(tmp_db, admin_client):
     assert '<th class="store-name">门店名称</th>' in page
     # 编码单独一列，不再塞在门店名下面
     assert '<td class="incentive-store-code">10000001</td>' in page
+
+
+def test_carry_rows_sorted_by_area_manager(tmp_db, admin_client):
+    """搭载率表按区域经理排序：同一经理的店连在一起，没填经理的排最后。"""
+    from app import db as _db
+
+    with _db.get_db() as conn:
+        # 甲店属张管理，丁 / 戊店属刘经理：刘经理那一组要先出现
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='MAIN_STORE', v5_from_month='2026-11' "
+            "WHERE code IN ('store-alpha','store-delta','store-epsilon')"
+        )
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    tbl = page.split('aria-label="V5 搭载率考核明细"', 1)[1].split("</table>", 1)[0]
+    # 每行第 5 列是区域经理：验证按经理分组且升序
+    order = []
+    for chunk in tbl.split("<tr>")[1:]:
+        cells = chunk.split("<td")[1:]
+        if len(cells) < 5:
+            continue
+        order.append(cells[4].split(">", 1)[1].split("</td>", 1)[0].strip())
+    assert order, "没抓到区域经理列"
+    assert order == sorted(order), order
+    assert order[0] == "刘经理"
+
+
+def test_incentive_names_coded_store_missing_from_v5_list(tmp_db, admin_client):
+    """有移动编码但不在 V5 名单的店：页面点名说明，免得以为数据漏了。"""
+    from app import db as _db
+
+    with _db.get_db() as conn:
+        conn.execute(
+            "UPDATE stores SET v5_scheme='V5', v5_category='MAIN_STORE', v5_from_month='2026-11' "
+            "WHERE code='store-alpha'"
+        )
+    page = admin_client.get("/incentive").get_data(as_text=True)
+    assert "不在 V5 考核名单里" in page
+    hint = page.split("不在 V5 考核名单里", 1)[1].split("</p>", 1)[0]
+    assert "示例乙店" in hint       # 有编码、不在名单 → 点名
+    assert "示例甲店" not in hint    # 已在名单里，不该被点名
