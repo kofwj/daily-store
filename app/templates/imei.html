@@ -31,6 +31,8 @@
       <tr class="{{ 'act-pending' if pending }}">
         <td class="col-model">
           {{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}
+          {# 采购网商品编码：机型下面一行小字，按型号对上的才有（同型号颜色/容量共用一个基础码）；没对上不显示，不猜 #}
+          {% if row.pcode %}<div class="pcode" title="采购网商品编码">{{ row.pcode }}</div>{% endif %}
           {% if can_write %}<a class="btn imei-open" href="#act-{{ row.imei }}" aria-expanded="false" aria-label="填报 {{ row.imei }}">自报</a>{% endif %}
         </td>
         <td class="num">{{ row.imei }}</td>

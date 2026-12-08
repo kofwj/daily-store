@@ -123,7 +123,7 @@
       <tbody>
         {% for row in group.rows %}
         <tr>
-          <td class="col-model">{{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}</td>
+          <td class="col-model">{{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}{% if row.pcode %}<div class="pcode" title="采购网商品编码">{{ row.pcode }}</div>{% endif %}</td>
           <td class="num">{{ row.imei }}</td>
           <td>
             {% if tab == 'unmapped' %}{{ row.dispatch_store or row.sold_store or '—' }}
@@ -193,7 +193,7 @@
       <tbody>
         {% for row in group.rows %}
         <tr>
-          <td>{{ row.model or '—' }}</td>
+          <td>{{ row.model or '—' }}{% if row.pcode %}<div class="pcode" title="采购网商品编码">{{ row.pcode }}</div>{% endif %}</td>
           <td class="num">{{ row.imei }}</td>
           <td>{{ row.own_store or '—' }}</td>
           <td><span class="chip">在库待售</span></td>

@@ -44,6 +44,7 @@ from .db_decl import (
 from .db_decl import (
     ensure as _ensure_decl,
 )
+from .pcode_seed import PCODE_SEED
 
 # 门店能自报的三种结论。前两种是「有答案」，待核是「我还得问」。
 # 「非本店」2026-11-09 用户拍板下线：新报不接受，老记录仍原样显示/导出。
@@ -508,6 +509,17 @@ _SCHEMA_STMTS = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_imei_todo_store ON imei_todo(store_id, remain_days)",
     "CREATE INDEX IF NOT EXISTS idx_imei_todo_status ON imei_todo(status, seen)",
+    # 采购网商品编码 ↔ 型号。只做展示用的一层对照，不参与任何判定：
+    # 编码前半段（如 `vivoV2609AGSC`）同一个型号只有一个，方括号里只是「颜色-容量-内存」，
+    # 所以按型号存一条就够；台账 `imei_todo.model` 取「全网通」之前那段来对。
+    # 型号不在表里 = 没对上，页面留空，绝不按相近型号去猜。
+    """
+    CREATE TABLE IF NOT EXISTS imei_model_pcode (
+        model TEXT PRIMARY KEY,
+        pcode TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS imei_reports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -652,6 +664,7 @@ _SCHEMA_OBJECTS = (
     "imei_mark_log",
     "idx_imei_todo_store",
     "idx_imei_todo_status",
+    "imei_model_pcode",
     "idx_imei_reports_imei",
     "idx_imei_reports_store",
     "idx_imei_mark_log_imei",
@@ -727,7 +740,7 @@ _COLUMNS = {
     "city": ("市", "城市"),
 }
 # 移动串码系统导出的列名 → 表字段。中英文都认，方便对方导出时列名不统一。
-# 完整的 39 列样本见 `南通待查_20261111/给移动的查询说明.md`；这里只挑判定要用的。
+# 完整的 39 列样本见 `docs/data/南通待查_20261111/给移动的查询说明.md`；这里只挑判定要用的。
 _MOBILE_COLUMNS = {
     "imei": ("串号", "imei", "IMEI", "串码", "终端串号"),
     "state": ("状态", "state", "串码状态", "库存状态"),
@@ -1094,6 +1107,145 @@ def pool_picker(
         out.append({"imei": str(row["imei"]), "model": str(row["model"] or "")})
     return out
 
+# ---------- 采购网商品编码 ↔ 型号 ----------
+#
+# 编码形如 `vivoV2609AGSC[白-512G-12G]`：前半段（基础码）同一个型号只有一个，
+# 方括号里只是「颜色-容量-内存」—— 2026-12-08 用户指出。所以对照表按**型号**存。
+# 台账机型是「商品(SKU)」全串（`X500全网通(12+512G) 晴天`），取「全网通」之前那段做键：
+# 新颜色 / 新容量的机器上线当天就有编码，不用等表格更新。
+# 只切「全网通」，**不做任何后缀归一**：`Y60i AI版` / `Y600i AI版` / `Y500s AI版`
+# 跟 `Y60i` / `Y600i` / `Y500s` 是不同机型串（2026-12-08 用户拍板），各有各的编码，
+# 别「顺手」把「 AI版」抹掉去复用别人的码。
+_PCODE_MODEL_RE = re.compile(r"^(.*?)全网通")
+
+
+def pcode_key(model: Any) -> str:
+    """机型全串 → 型号键：`X500 Pro Max全网通(16+512G) 晴天` → `X500 Pro Max`。
+
+    本来就没有「全网通」的（比如只写了型号名）就整串当一个键；
+    空白归一后为空串 = 认不出，页面留空，不猜。
+    注意：只按「全网通」切，不剥「 AI版」这类后缀 —— 它们是不同机型串。
+
+    """
+    text = re.sub(r"\s+", " ", str(model or "")).strip()
+    m = _PCODE_MODEL_RE.match(text)
+    return (m.group(1).strip() if m else text)
+
+
+def pcode_base(code: Any) -> str:
+    """采购网商品编码 → 基础码：`vivoV2609AGSC[白-512G-12G]` → `vivoV2609AGSC`。"""
+    return re.sub(r"\s+", " ", str(code or "")).strip().split("[")[0].strip()
+
+
+def norm_pcode_pairs(
+    pairs: Iterable[Tuple[Any, Any]]
+) -> Tuple[Dict[str, str], List[str], int]:
+    """把 (商品(SKU)/型号, 采购网商品编码) 归到 {型号: 基础码}。
+
+    返回 `(映射, 冲突说明, 跳过行数)`。同一个型号给出两个不同基础码 = 源表自相矛盾，
+    记进冲突里**绝不替人挑一个**——挑错就是把门店指到别的机器上。
+    """
+    mapping: Dict[str, str] = {}
+    conflicts: List[str] = []
+    skipped = 0
+    for raw_model, raw_code in pairs:
+        key = pcode_key(raw_model)
+        code = pcode_base(raw_code)
+        if not key or not code:
+            skipped += 1
+            continue
+        if key in mapping:
+            if mapping[key] != code:
+                conflicts.append("%s：%s / %s" % (key, mapping[key], code))
+            else:
+                skipped += 1
+            continue
+        mapping[key] = code
+    return mapping, conflicts, skipped
+
+
+def _seed_pcodes(conn: sqlite3.Connection) -> None:
+    """建表后灌一次种子（`app/pcode_seed.py`）：库里已有行就原样跳过。"""
+    if conn.execute("SELECT COUNT(*) FROM imei_model_pcode").fetchone()[0]:
+        return
+    now = _now()
+    conn.executemany(
+        "INSERT OR IGNORE INTO imei_model_pcode (model, pcode, updated_at) VALUES (?, ?, ?)",
+        [(model, code, now) for model, code in PCODE_SEED.items()],
+    )
+
+
+def upsert_pcodes(
+    conn: sqlite3.Connection, pairs: Iterable[Tuple[Any, Any]]
+) -> Dict[str, int]:
+    """把 (商品(SKU)/型号, 采购网商品编码) 写进 `imei_model_pcode`，可反复跑。
+
+    同一个型号的多行（不同颜色 / 容量）会收敛成一条，这也是这张表按型号存的意义。
+    返回 `{"inserted", "updated", "unchanged", "skipped"}`（按型号计）。
+    源表里同一个型号给出两个不同基础码时抛 `ValueError`，一行都不写。
+    """
+    ensure(conn)
+    mapping, conflicts, skipped = norm_pcode_pairs(pairs)
+    if conflicts:
+        raise ValueError("同一型号对应多个基础码，先修正源表：\n  " + "\n  ".join(conflicts))
+    now = _now()
+    stat = {"inserted": 0, "updated": 0, "unchanged": 0, "skipped": skipped}
+    for model, code in mapping.items():
+        row = conn.execute(
+            "SELECT pcode FROM imei_model_pcode WHERE model = ?", (model,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO imei_model_pcode (model, pcode, updated_at) VALUES (?, ?, ?)",
+                (model, code, now),
+            )
+            stat["inserted"] += 1
+        elif str(row[0] or "") != code:
+            conn.execute(
+                "UPDATE imei_model_pcode SET pcode = ?, updated_at = ? WHERE model = ?",
+                (code, now, model),
+            )
+            stat["updated"] += 1
+        else:
+            stat["unchanged"] += 1
+    return stat
+
+
+def pcode_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    """整张对照表（型号 → 采购网基础码），给页面 / 脚本 / 单测读。"""
+    ensure(conn)
+    return {
+        str(r[0]): str(r[1])
+        for r in conn.execute("SELECT model, pcode FROM imei_model_pcode ORDER BY model")
+    }
+
+
+def _with_pcode(conn: sqlite3.Connection, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """给池子行补采购网编码（按型号对，同型号颜色/容量共用一个基础码）；没对上就是空串。"""
+    pcmap = pcode_map(conn)
+    for row in rows:
+        row["pcode"] = pcmap.get(pcode_key(row.get("model")), "")
+    return rows
+
+
+def pcode_missing_models(conn: sqlite3.Connection, limit: int = 30) -> List[Dict[str, Any]]:
+    """还没编码的在办型号（按台数排）：补表清单，只给人看，不参与判定。"""
+    ensure(conn)
+    have = pcode_map(conn)
+    rows = conn.execute(
+        "SELECT model, COUNT(*) AS n FROM imei_todo"
+        " WHERE seen = 1 AND status = ? GROUP BY model",
+        (STATUS_SOLD,),
+    ).fetchall()
+    agg: Dict[str, int] = {}
+    for r in rows:
+        key = pcode_key(r["model"])
+        if not key or have.get(key):
+            continue
+        agg[key] = agg.get(key, 0) + int(r["n"] or 0)
+    ordered = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [{"model": k, "n": v} for k, v in ordered[: int(limit)]]
+
 def ensure(conn: sqlite3.Connection) -> None:
     # 不用 executescript：sqlite3.executescript 会先发隐式 COMMIT，若外层正握着写事务会被提前提交；
     # 先只读查 sqlite_master / table_info，表与索引齐备时零 DDL 执行、零表结构锁。
@@ -1108,6 +1260,9 @@ def ensure(conn: sqlite3.Connection) -> None:
     if len(existing) < len(_SCHEMA_OBJECTS):
         for stmt in _SCHEMA_STMTS:
             conn.execute(stmt)
+        # 表刚建出来 = 老库第一次上线这套映射，顺手灌一次种子。
+        # 只在建表这一支灌：库里已有数据时不再覆盖（维护走脚本 upsert）。
+        _seed_pcodes(conn)
     needs_city_backfill = False
     for table, added in (
         ("imei_todo", _ADDED_COLUMNS),
@@ -1972,6 +2127,8 @@ def todo_board(
     ).fetchall()
     keys = [str(r["imei"]) for r in rows]
     mob = mobile_map(conn, keys)
+    # 采购网编码按型号对：一次读全表，循环里查字典（型号键要过正则，不在 SQL 里拼）
+    pcmap = pcode_map(conn)
     asked = mobile_asked(conn, keys)
     freshness = fresh or mobile_freshness(conn)
 
@@ -2039,6 +2196,8 @@ def todo_board(
             "store_short": str(r["store_short"] or ""),
             "model": str(r["model"] or ""),
             "sp": str(r["sp"] or ""),
+            # 采购网商品编码（按型号对上才有，没对上留空）
+            "pcode": pcmap.get(pcode_key(r["model"]), ""),
             "sold_day": sold_day,
             "age": age,
             "band": band,
@@ -2963,7 +3122,7 @@ def pool_rows(
         if limit:
             sql += " LIMIT ?"
             pool_params = [*pool_params, int(limit)]
-        return enrich([dict(row) for row in conn.execute(sql, pool_params)])
+        return _with_pcode(conn, enrich([dict(row) for row in conn.execute(sql, pool_params)]))
     if source == "unmapped":
         where, pool_params = _unmapped_where()
         city_sql, city_params = _city_filter_sql("t", cities)
@@ -2990,7 +3149,7 @@ def pool_rows(
         if limit:
             sql += " LIMIT ?"
             pool_params = [*pool_params, int(limit)]
-        return enrich([dict(row) for row in conn.execute(sql, pool_params)])
+        return _with_pcode(conn, enrich([dict(row) for row in conn.execute(sql, pool_params)]))
     city_sql, city_params = _city_filter_sql("t", cities)
     sql = f"""
         SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.store_id,
@@ -3008,7 +3167,7 @@ def pool_rows(
     if limit:
         sql += " LIMIT ?"
         params.append(int(limit))
-    return [dict(row) for row in conn.execute(sql, params)]
+    return _with_pcode(conn, [dict(row) for row in conn.execute(sql, params)])
 
 
 def summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> Dict[str, Any]:

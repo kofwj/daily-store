@@ -2140,6 +2140,16 @@ table.report-grid tr.act-pending td.num { color: var(--muted); }
 .imei-grid .sheet-head,
 .imei-grid .sheet-close { display: none; }
 
+/* 采购网商品编码（机型下面那行小字）：等宽 + 可整段选中，
+   长按 / 双击一次选中整串，直接贴到采购网去搜这个商品。 */
+.imei-grid .pcode {
+  margin-top: 2px;
+  font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+  word-break: break-all;
+  user-select: all;
+}
+
 @media (max-width: 800px) {
   /* 表格保留可读列宽（15 位串码不折行），横向滑动只为了看后面几列；
      第一列吸住，所以「自报」入口永远在第一屏，不用滑。 */
@@ -2157,6 +2167,10 @@ table.report-grid tr.act-pending td.num { color: var(--muted); }
   }
   .imei-grid thead th:first-child { z-index: 3; background: #f8fafc; }
   .imei-grid tr.act-pending td.col-model { background: #fbfcfe; }
+  /* 采购网商品编码：机型下面那行小字，等宽 + 可整段选中（长按复制去采购网搜）。
+     手机上沿用吸住列 116px 的宽度，靠 break-all 折行，不挤掉「自报」入口。 */
+  .imei-grid td.col-model .pcode { max-width: 116px; }
+
   /* 手机端最右那列操作区默认还留着：没 JS 时它是唯一入口，不能一上来就藏。
      JS 把抽屉接好之后会给 <html> 加 .imei-sheet-ready，这时才隐藏重复的一列，
      少滑一段距离。 */

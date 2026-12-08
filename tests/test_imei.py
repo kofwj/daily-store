@@ -3404,3 +3404,173 @@ def test_gap_claim_writes_to_own_store_and_closes_other_store_row(client):
             == beta_id
         )
         assert db_imei.pool_rows(conn, source="gap", cities=["示例市"]) == []
+
+
+# ---------- 采购网商品编码：机型下面那行小字（2026-12-08） ----------
+#
+# 口径：按**型号**对（机型取「全网通」之前那段），同型号的颜色/容量共用同一个基础码。
+# 型号不在表里就留空，绝不按相近型号去猜。
+def test_pcode_shows_under_model(client):
+    """对上映射的型号：机型列下面显示采购网基础码（种子里有 X500）。"""
+    _login(client)
+    _upload(client, _row("860000000000901", ALPHA, model="X500全网通(12+512G) 晴天"))
+    html = client.get("/imei").get_data(as_text=True)
+    assert "X500全网通(12+512G) 晴天" in html
+    assert 'class="pcode"' in html
+    assert "vivoV2609AGSC" in html
+
+
+def test_pcode_same_model_other_color_and_storage(client):
+    """同一个型号换个颜色 / 容量（源表里没这行）照样显示同一个基础码。"""
+    _login(client)
+    _upload(client, _row("860000000000907", ALPHA, model="X500全网通(16+1T) 没这个颜色"))
+    html = client.get("/imei").get_data(as_text=True)
+    assert "X500全网通(16+1T) 没这个颜色" in html
+    assert "vivoV2609AGSC" in html
+
+
+def test_pcode_left_blank_when_model_unknown(client):
+    """型号不在对照表里：不显示编码，宁可空着也不猜一个看起来像的。"""
+    _login(client)
+    _upload(client, _row("860000000000902", ALPHA, model="Z999全网通(12+512G) 没这个颜色"))
+    html = client.get("/imei").get_data(as_text=True)
+    assert "Z999全网通(12+512G) 没这个颜色" in html
+    assert 'class="pcode"' not in html
+
+
+def test_pcode_key_and_base():
+    """型号键取「全网通」之前那段；编码剥掉 `[颜色-容量-内存]` 后缀。"""
+    assert db_imei.pcode_key("X500 Pro Max 卫星通信版全网通(16+1T) 晴天") == "X500 Pro Max 卫星通信版"
+    assert db_imei.pcode_key("Y600 Pro") == "Y600 Pro"
+    assert db_imei.pcode_key("") == ""
+    assert db_imei.pcode_base("vivoV2609AGSC[白-512G-12G]") == "vivoV2609AGSC"
+    assert db_imei.pcode_base("vivoV2609AGSC") == "vivoV2609AGSC"
+    assert db_imei.pcode_base("") == ""
+    # 「AI版」是另一个机型串（2026-12-08 用户拍板），只切「全网通」，不剥后缀
+    assert db_imei.pcode_key("Y60i AI版全网通(4+128G) 鸿运紫配色") == "Y60i AI版"
+    assert db_imei.pcode_key("Y600i AI版全网通(6+256G) 满天星") == "Y600i AI版"
+
+
+def test_pcode_ai_ban_does_not_borrow_plain_model(client):
+    """`Y60i` 和 `Y60i AI版` 是两个机型串：各有各的码，谁也不蹭谁的。"""
+    _login(client)
+    _upload(
+        client,
+        _row("860000000000908", ALPHA, model="Y60i全网通(4+128G) 鸿运紫配色"),
+        _row("860000000000909", ALPHA, model="Y60i AI版全网通(4+128G) 鸿运紫配色"),
+    )
+    with db.get_db() as conn:
+        board = db_imei.todo_board(conn, None)
+        rows = board["active_rows"] + board["pending_rows"] + board["reported_rows"] + board["held_rows"]
+        by_imei = {r["imei"]: r for r in rows}
+        assert by_imei["860000000000908"]["pcode"] == "vivoV2542AGSC"   # Y60i 的码
+        assert by_imei["860000000000909"]["pcode"] == "V2542GAISC"      # Y60i AI版 自己的码
+        assert by_imei["860000000000908"]["pcode"] != by_imei["860000000000909"]["pcode"]
+    html = client.get("/imei").get_data(as_text=True)
+    assert "Y60i AI版全网通(4+128G) 鸿运紫配色" in html
+    assert html.count('class="pcode"') == 2   # 两行各有自己的小字
+
+
+def _load_pcode_script():
+    """按路径加载 scripts/import_purchase_codes.py（scripts 不是包）。"""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "import_purchase_codes.py"
+    spec = importlib.util.spec_from_file_location("import_purchase_codes", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pcode_script_reads_csv_and_rejects_missing_code_column(tmp_path):
+    """补表最常见的形式是 CSV：认「型号 + 采购网商品编码」；没有编码列就报错，绝不瞎导。"""
+    mod = _load_pcode_script()
+    ok = tmp_path / "ok.csv"
+    ok.write_text(
+        "型号,在办台数,采购网商品编码\nY500s,43,vivoV2662AGSC\n", encoding="utf-8-sig"
+    )
+    assert mod.read_pairs(ok) == [("Y500s", "vivoV2662AGSC")]
+    bad = tmp_path / "bad.csv"
+    bad.write_text("型号,在办台数\nY500s,43\n", encoding="utf-8-sig")
+    with pytest.raises(ValueError):
+        mod.read_pairs(bad)
+
+def test_upsert_pcodes_collapses_to_model(tmp_db):
+    """同型号多行（不同颜色/容量）只落一条；重复导 unchanged；矛盾时整批拒绝。"""
+    with db.get_db() as conn:
+        pairs = [
+            ("Z999全网通(12+256G) 白", "vivoV9999AGSC[白-256G-12G]"),
+            ("Z999全网通(12+512G) 黑", "vivoV9999AGSC[黑-512G-12G]"),
+            ("Z999全网通(16+512G) 灰", "vivoV9999AGSC[灰-512G-16G]"),
+        ]
+        first = db_imei.upsert_pcodes(conn, pairs)
+        assert first["inserted"] == 1     # 三行收敛成一个型号
+        assert db_imei.pcode_map(conn)["Z999"] == "vivoV9999AGSC"
+        again = db_imei.upsert_pcodes(conn, pairs)
+        assert (again["inserted"], again["updated"], again["unchanged"]) == (0, 0, 1)
+        db_imei.upsert_pcodes(conn, [("Z999全网通(12+256G) 白", "vivoV8888AGSC[白-256G-12G]")])
+        assert db_imei.pcode_map(conn)["Z999"] == "vivoV8888AGSC"
+        # 同一型号两个基础码 = 源表自相矛盾，不许替人挑一个
+        with pytest.raises(ValueError):
+            db_imei.upsert_pcodes(
+                conn,
+                [("Z888全网通(12+256G) 白", "vivoV1111AGSC"),
+                 ("Z888全网通(12+512G) 黑", "vivoV2222AGSC")],
+            )
+        assert "Z888" not in db_imei.pcode_map(conn)
+
+
+def test_todo_board_carries_pcode(client):
+    """页面数据源把编码带在行上；型号对不上的行是空串（模板据此不渲染那行小字）。"""
+    _login(client)
+    _upload(
+        client,
+        _row("860000000000903", ALPHA, model="X500全网通(12+512G) 晴天"),
+        _row("860000000000904", ALPHA, model="Z999全网通(12+512G) 没这个颜色"),
+    )
+    with db.get_db() as conn:
+        board = db_imei.todo_board(conn, None)
+        rows = board["active_rows"] + board["pending_rows"] + board["reported_rows"] + board["held_rows"]
+        by_imei = {r["imei"]: r for r in rows}
+        assert by_imei["860000000000903"]["pcode"] == "vivoV2609AGSC"
+        assert by_imei["860000000000904"]["pcode"] == ""
+
+
+def test_pcode_missing_models_lists_gap(client):
+    """没编码的在办型号要能被列出来（补表清单），对上的不进清单。"""
+    _login(client)
+    _upload(
+        client,
+        _row("860000000000905", ALPHA, model="X500全网通(12+512G) 晴天"),
+        _row("860000000000906", ALPHA, model="Z999全网通(12+512G) 没这个颜色"),
+    )
+    with db.get_db() as conn:
+        missing = db_imei.pcode_missing_models(conn, 50)
+        models = {r["model"] for r in missing}
+        assert "Z999" in models
+        assert "X500" not in models
+        assert all(r["n"] >= 1 for r in missing)
+
+
+def test_pool_page_shows_pcode(client):
+    """串码池页也显示采购网编码：按型号对，同型号换颜色/容量照样显示同一个基础码。"""
+    _login(client)
+    body = _stock_csv(
+        f"860000000000920,示例市,{ALPHA},X500全网通(12+512G) 晴天,移动顺差,2026-11-02,,1",
+        f"860000000000921,示例市,{ALPHA},Z999全网通(12+512G) 没这个颜色,移动顺差,2026-11-02,,1",
+    )
+    client.post(
+        "/imei/import",
+        data={"csv_file": (body, "stock.csv")},
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+    with db.get_db() as conn:
+        rows = {r["imei"]: r for r in db_imei.pool_rows(conn)}
+        assert rows["860000000000920"]["pcode"] == "vivoV2609AGSC"
+        assert rows["860000000000921"]["pcode"] == ""
+    html = client.get(f"/imei/pool?store={ALPHA}").get_data(as_text=True)
+    assert "X500全网通(12+512G) 晴天" in html
+    assert "vivoV2609AGSC" in html
+    assert html.count('class="pcode"') == 1   # 只有 X500 那行有小字
