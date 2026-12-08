@@ -1,0 +1,748 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 680759c..fcc8da9 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -360,6 +360,25 @@ _SCHEMA_STMTS = (
+     # 一台机器同时只能有**一把**未释放的锁；释放后允许重新抢（历史行全部留着，释放不删行）
+     "CREATE UNIQUE INDEX IF NOT EXISTS uniq_imei_pool_lock_open ON imei_pool_lock(imei) WHERE released_at IS NULL",
+     "CREATE INDEX IF NOT EXISTS idx_imei_pool_lock_store ON imei_pool_lock(claim_store_id, released_at)",
++    """
++    CREATE TABLE IF NOT EXISTS imei_transfer (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        imei TEXT NOT NULL,
++        from_store_id INTEGER,
++        from_store TEXT NOT NULL DEFAULT '',
++        to_store_id INTEGER NOT NULL REFERENCES stores(id),
++        biz_date TEXT NOT NULL,
++        note TEXT NOT NULL DEFAULT '',
++        user_id INTEGER,
++        created_at TEXT NOT NULL,
++        cancelled_at TEXT,
++        cancelled_by INTEGER
++    )
++    """,
++    # 一台机器同时只能有一条未撤销的调拨；撤销后允许再调（历史行全留着）
++    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_imei_transfer_open ON imei_transfer(imei) WHERE cancelled_at IS NULL",
++    "CREATE INDEX IF NOT EXISTS idx_imei_transfer_to ON imei_transfer(to_store_id, cancelled_at)",
++    "CREATE INDEX IF NOT EXISTS idx_imei_transfer_date ON imei_transfer(biz_date)",
+ )
+ 
+ # ensure() 的快速路径要认全这些对象；新增审计表时同步加进来，否则老库会漏建。
+@@ -379,6 +398,10 @@ _SCHEMA_OBJECTS = (
+     "imei_pool_lock",
+     "uniq_imei_pool_lock_open",
+     "idx_imei_pool_lock_store",
++    "imei_transfer",
++    "uniq_imei_transfer_open",
++    "idx_imei_transfer_to",
++    "idx_imei_transfer_date",
+ )
+ 
+ # 老库上补列（表是懒建的，之前跑过的库没有这些列）
+@@ -448,39 +471,209 @@ def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str,
+     return dict(rows[0])
+ 
+ 
++def open_transfer_sql(alias: str = "t", direction: str = "in") -> str:
++    """「这台有一条**还在生效**的调拨」的 SQL 片段（唯一来源）。
++
++    `direction='in'`：调到本店（调入店的候选要包含它）
++    `direction='out'`：从本店调出（调出店的候选要排除它）
++
++    生效条件：未撤销 **且 库存快照还没走到调拨日之后**（`asof <= biz_date`）。
++    一旦导入了更新日期的库存清单（`asof > biz_date`），归属就以清单为准，
++    这条调拨不再影响候选——记录仍留着当留痕，页面上标「已由清单接管」。
++    """
++    field = "to_store_id" if direction == "in" else "from_store_id"
++    return (
++        f"EXISTS (SELECT 1 FROM imei_transfer x "
++        f"WHERE x.imei={alias}.imei AND x.cancelled_at IS NULL "
++        f"AND x.{field}=s.id "
++        f"AND COALESCE(NULLIF({alias}.asof,''), '') <= x.biz_date)"
++    )
++
++
++def transfer_rows(
++    conn: sqlite3.Connection,
++    *,
++    store_ids: Optional[Sequence[int]] = None,
++    open_only: bool = True,
++    limit: int = 200,
++) -> List[Dict[str, Any]]:
++    """调拨明细（管理员看全量，门店看与自己相关的）。"""
++    ensure(conn)
++    where = ["1=1"]
++    params: List[Any] = []
++    if open_only:
++        where.append("x.cancelled_at IS NULL")
++    if store_ids is not None:
++        clause, ids = _store_in("x.to_store_id", store_ids)
++        where.append(f"({clause} OR x.from_store_id IN ({','.join('?' * len(ids))}))")
++        params.extend(ids)
++        params.extend(ids)
++    sql = f"""
++        SELECT x.*, t.model AS model, t.status AS status,
++               CASE WHEN x.cancelled_at IS NULL
++                     AND COALESCE(NULLIF(t.asof,''), '') > x.biz_date
++                    THEN 1 ELSE 0 END AS taken_over,
++               fs.short_name AS from_short, fs.name AS from_name,
++               ts.short_name AS to_short, ts.name AS to_name,
++               u.display_name AS by_name,
++               cu.display_name AS cancel_name
++        FROM imei_transfer x
++        LEFT JOIN imei_todo t ON t.imei = x.imei
++        LEFT JOIN stores fs ON fs.id = x.from_store_id
++        LEFT JOIN stores ts ON ts.id = x.to_store_id
++        LEFT JOIN users u ON u.id = x.user_id
++        LEFT JOIN users cu ON cu.id = x.cancelled_by
++        WHERE {' AND '.join(where)}
++        ORDER BY x.biz_date DESC, x.id DESC
++        LIMIT ?
++    """
++    params.append(int(limit))
++    return [dict(row) for row in conn.execute(sql, params)]
++
++
++def record_transfer(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    to_store_id: int,
++    biz_date: date,
++    from_store_id: Optional[int] = None,
++    from_store: str = "",
++    note: str = "",
++    user_id: Optional[int] = None,
++) -> Dict[str, Any]:
++    """调入店登记一条调拨（只增不改；撤销另写一行，不删历史）。
++
++    只认**池子里还在的那台**（`未售 + seen=1 + 无有效声明`）：
++    - 已卖掉的机器不允许再调（会被声明/成交挡掉）；
++    - 同一台同时只能有一条未撤销的调拨（唯一索引兜底）；
++    - **不写 `imei_todo.own_store`**：明天早上导库存，那份快照才是归属的权威，
++      写了也会被 UPSERT 覆盖。
++    """
++    ensure(conn)
++    imei = str(imei or "").strip()
++    if not imei:
++        raise ValueError("要填串码")
++    row = conn.execute(
++        f"""
++        SELECT t.imei, t.model, t.own_store FROM imei_todo t
++        WHERE t.imei=? AND t.seen=1 AND t.status=? AND {no_live_decl_sql()}
++        """,
++        (imei, STATUS_STOCK),
++    ).fetchone()
++    if row is None:
++        raise ValueError("这台不在池子里（可能已卖出、已调走或不在最新库存清单）")
++    old = conn.execute(
++        "SELECT x.*, COALESCE(NULLIF(t.asof,''), '') AS todo_asof FROM imei_transfer x "
++        "JOIN imei_todo t ON t.imei = x.imei "
++        "WHERE x.imei=? AND x.cancelled_at IS NULL",
++        (imei,),
++    ).fetchone()
++    if old is not None and str(old["todo_asof"] or "") > str(old["biz_date"] or ""):
++        # 旧调拨已经被更新的库存清单接管：自动失效（记原因），历史行保留，
++        # 这样同一台可以按新的归属再调一次（唯一索引也不会撞）。
++        conn.execute(
++            "UPDATE imei_transfer SET cancelled_at=?, cancelled_by=NULL, "
++            "note = CASE WHEN note='' THEN ? ELSE note || ' · ' || ? END "
++            "WHERE id=? AND cancelled_at IS NULL",
++            (_now(), "库存清单已接管，自动失效", "库存清单已接管，自动失效", int(old["id"])),
++        )
++        old = None
++    if old is not None:
++        if int(old["to_store_id"]) == int(to_store_id):
++            return {"created": False, "reason": "same_target", "id": int(old["id"])}
++        to_short = conn.execute(
++            "SELECT short_name, name FROM stores WHERE id=?", (int(old["to_store_id"]),)
++        ).fetchone()
++        who = (to_short["short_name"] or to_short["name"] or "") if to_short else ""
++        raise ValueError(f"这台已经调给 {who} 了，先撤销那条再改")
++    # 调出店：没传就按库存清单的登记店认；对不上档案就留空（别硬塞一个错的 id）
++    from_name = (from_store or str(row["own_store"] or "")).strip()
++    if not from_store_id and from_name:
++        hit = conn.execute(
++            "SELECT id FROM stores WHERE name=? OR short_name=?", (from_name, from_name)
++        ).fetchone()
++        if hit is not None:
++            from_store_id = int(hit["id"])
++    begin_immediate(conn)
++    cur = conn.execute(
++        """
++        INSERT INTO imei_transfer(
++            imei, from_store_id, from_store, to_store_id, biz_date, note, user_id, created_at
++        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++        """,
++        (
++            imei,
++            int(from_store_id) if from_store_id else None,
++            from_name[:80],
++            int(to_store_id),
++            biz_date.isoformat(),
++            (note or "").strip()[:200],
++            int(user_id) if user_id else None,
++            _now(),
++        ),
++    )
++    return {"created": True, "id": int(cur.lastrowid or 0)}
++
++
++def cancel_transfer(
++    conn: sqlite3.Connection,
++    transfer_id: int,
++    *,
++    user_id: Optional[int] = None,
++    is_admin: bool = False,
++) -> bool:
++    """撤销一条调拨：只写 `cancelled_at/cancelled_by`，不删行。"""
++    ensure(conn)
++    if not is_admin:
++        raise PermissionError("forbidden")
++    begin_immediate(conn)
++    cur = conn.execute(
++        "UPDATE imei_transfer SET cancelled_at=?, cancelled_by=? WHERE id=? AND cancelled_at IS NULL",
++        (_now(), int(user_id) if user_id else None, int(transfer_id)),
++    )
++    return bool(cur.rowcount)
++
++
+ def pool_picker(
+-    conn: sqlite3.Connection, store_name: str = "", limit: int = 120
++    conn: sqlite3.Connection, store_id: Optional[int] = None, limit: int = 120
+ ) -> List[Dict[str, Any]]:
+-    """触客页「顺差串码」下拉候选：**本店库存登记的在库顺差机**。
++    """触客页「顺差串码」下拉候选：**本店库存登记的 + 今天调入本店的**在库顺差机。
+ 
+     为什么只给本店：池子是南通共享池，A 店可以卖 B 店库存的机器，但门店最常卖的
+     还是自己店里那几台；把 900 多台全塞进下拉，手机端没法用。要卖别家的机器，
+     照旧填尾号 6 位（服务端按 IMEI 模糊查，全池都能命中）。
+ 
+-    下拉只给**串码本身**（用户 2026-11-10 拍板）：机型和颜色由页面在选中后回填到
+-    「机型」那一栏，串码这一格只放串码，对上机器上的标签最快。
++    调拨（用户 2026-11-10 拍板「调入店记」）：调入店的候选**包含**它调进来的那几台，
++    调出店的候选**排除**已经调走的——两边下拉都跟着调拨走，不必等次日快照。
++
++    下拉只给**串码本身**：机型和颜色由页面在选中后回填到「机型」那一栏，
++    串码这一格只放串码，对上机器上的标签最快。
+     """
+     ensure(conn)
+-    if not store_name:
++    if not store_id:
+         return []
+     rows = conn.execute(
+         f"""
+-        SELECT t.imei, t.model, t.own_store
++        SELECT t.imei, t.model
+         FROM imei_todo t
++        JOIN stores s ON s.id = ?
+         WHERE t.seen=1 AND t.status=?
+           AND {no_live_decl_sql()}
+-          AND t.own_store=?
++          AND (
++            (t.own_store = s.name AND NOT {open_transfer_sql("t", "out")})
++            OR {open_transfer_sql("t", "in")}
++          )
+         ORDER BY t.imei
+         LIMIT ?
+         """,
+-        (STATUS_STOCK, store_name, int(limit)),
++        (int(store_id), STATUS_STOCK, int(limit)),
+     ).fetchall()
+     out: List[Dict[str, Any]] = []
+     for row in rows:
+         out.append({"imei": str(row["imei"]), "model": str(row["model"] or "")})
+     return out
+ 
+-
+ def ensure(conn: sqlite3.Connection) -> None:
+     # 不用 executescript：sqlite3.executescript 会先发隐式 COMMIT，若外层正握着写事务会被提前提交；
+     # 先只读查 sqlite_master / table_info，表与索引齐备时零 DDL 执行、零表结构锁。
+diff --git a/app/templates/imei.html b/app/templates/imei.html
+index 05c81d4..16a8292 100644
+--- a/app/templates/imei.html
++++ b/app/templates/imei.html
+@@ -225,6 +225,11 @@
+   <a href="{{ url_for('imei_marks') }}">门店标记清单{% if marked_n %}（{{ marked_n }} 台）{% endif %}</a>
+   —— 标过异网 / 点过已激活的机器，可逐行撤销，每次动作都有留痕。
+ </p>
++<p class="muted">
++  <a href="{{ url_for('imei_transfer') }}">调拨台账</a>
++  —— 门店之间调货：<b>调入店</b>记一笔，调入店的触客下拉就会出现这台、调出店的看不到；
++  明天导库存清单时归属以清单为准，这里只留痕（管理员可撤销）。
++</p>
+ <p class="muted">
+   <a href="{{ url_for('imei_carryover') }}">{{ grace_label }} 存量结转清单{% if carryover_n %}（{{ carryover_n }} 台）{% endif %}</a>
+   · <a href="{{ url_for('imei_export_carryover') }}">导出 CSV</a>
+diff --git a/app/templates/imei_transfer.html b/app/templates/imei_transfer.html
+new file mode 100644
+index 0000000..c64e335
+--- /dev/null
++++ b/app/templates/imei_transfer.html
+@@ -0,0 +1,143 @@
++{% extends "base.html" %}
++{% block title %}调拨台账 · 串码待办{% endblock %}
++{% block body_class %}imei-page{% endblock %}
++{% block body %}
++<div class="page-head">
++  <div class="page-title">
++    <h1>调拨台账</h1>
++    <p class="muted">
++      调入店登记，系统只记事实 —— 库存归属仍以每天导入的库存清单为准
++      {% if scope.active %} · {{ scope.label }}{% endif %}
++    </p>
++  </div>
++  <form method="get" class="page-filters">
++    <label class="filter">
++      <span>范围</span>
++      <select name="show" onchange="this.form.submit()">
++        <option value="open" {{ 'selected' if open_only }}>只看生效中</option>
++        <option value="all" {{ 'selected' if not open_only }}>含已撤销</option>
++      </select>
++    </label>
++    <a class="btn ghost" href="{{ url_for('imei_page') }}">返回串码待办</a>
++    <a class="btn ghost" href="{{ url_for('imei_pool') }}">串码池（在库）</a>
++  </form>
++</div>
++
++<div class="flash-inline">
++  调拨只影响<b>今天谁来卖</b>：调入店的触客下拉会出现这几台，调出店的下拉里看不到它们。
++  明天早上导库存清单时，归属以那份清单为准，这里的记录只是留痕。
++  {% if is_admin %}撤销只有管理员能做，撤销后机器回到调出店的候选。{% endif %}
++</div>
++
++{% if can_write %}
++<div class="card">
++  <h2>记一笔调拨（调入店记）</h2>
++  <form method="post" action="{{ url_for('imei_transfer_post') }}" class="rules-form">
++    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
++    <label class="field">
++      <span>串码</span>
++      <input type="text" name="imei" inputmode="numeric" maxlength="32" required
++             placeholder="15 位串码（机器上的标签）" autocomplete="off">
++    </label>
++    <label class="field">
++      <span>调入哪家店</span>
++      <select name="to_store_id" required>
++        {% for s in stores %}
++        <option value="{{ s.id }}">{{ s.short_name or s.name }}</option>
++        {% endfor %}
++      </select>
++    </label>
++    <label class="field">
++      <span>从哪家店（可空）</span>
++      <select name="from_store_id">
++        <option value="">— 按库存清单自动认 —</option>
++        {% for s in stores %}
++        <option value="{{ s.id }}">{{ s.short_name or s.name }}</option>
++        {% endfor %}
++        <option value="0">（其他店 / 未建档店）</option>
++      </select>
++    </label>
++    <label class="field">
++      <span>调拨日期</span>
++      <input type="date" name="biz_date" value="{{ today_iso }}">
++    </label>
++    <label class="field">
++      <span>说明（可空）</span>
++      <input type="text" name="note" maxlength="200" placeholder="如 5 台从海门金花调来" autocomplete="off">
++    </label>
++    <p class="muted">
++      只能登记<b>池子里还在的那台</b>（未售、在最新库存清单里、没卖出过）。
++      一台同时只能有一条生效中的调拨。
++    </p>
++    <div class="toolbar"><button type="submit">记调拨</button></div>
++  </form>
++</div>
++{% endif %}
++
++<div class="card">
++  <h2>
++    {{ '生效中的调拨' if open_only else '全部调拨记录' }}
++    <span class="muted">{{ rows|length }} 条</span>
++  </h2>
++  {% if rows %}
++  <div class="report-table-scroll">
++    <table class="data report-grid">
++      <thead>
++        <tr>
++          <th class="left">调拨日期</th>
++          <th class="left">串码</th>
++          <th class="left">机型</th>
++          <th class="left">调出店</th>
++          <th class="left">调入店</th>
++          <th class="left">登记人</th>
++          <th class="left">说明</th>
++          <th class="left">状态</th>
++          {% if is_admin %}<th></th>{% endif %}
++        </tr>
++      </thead>
++      <tbody>
++        {% for r in rows %}
++        <tr>
++          <td class="left">{{ r.biz_date }}</td>
++          <td class="left"><code>{{ r.imei }}</code></td>
++          <td class="left">{{ r.model or '—' }}</td>
++          <td class="left">{{ r.from_short or r.from_name or r.from_store or '—' }}</td>
++          <td class="left">{{ r.to_short or r.to_name or '—' }}</td>
++          <td class="left">{{ r.by_name or '—' }}</td>
++          <td class="left">{{ r.note or '—' }}</td>
++          <td class="left">
++            {% if r.cancelled_at %}
++            <span class="status done">已撤销</span>
++            <div class="muted">{{ r.cancel_name or '' }} {{ r.cancelled_at[:16] }}</div>
++            {% elif r.taken_over %}
++            <span class="status done">已由清单接管</span>
++            <div class="muted">库存清单已更新，归属以清单为准；再调一次会自动作废旧记录</div>
++            {% else %}
++            <span class="status wait">生效中</span>
++            {% endif %}
++          </td>
++          {% if is_admin %}
++          <td class="right">
++            {% if not r.cancelled_at and not r.taken_over %}
++            <form method="post" action="{{ url_for('imei_transfer_post') }}"
++                  onsubmit="return confirm('撤销后这台回到原店候选，历史记录保留。确定？')">
++              <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
++              <input type="hidden" name="action" value="cancel">
++              <input type="hidden" name="transfer_id" value="{{ r.id }}">
++              <button class="ghost del-day" type="submit">撤销</button>
++            </form>
++            {% else %}
++            <span class="muted">已撤</span>
++            {% endif %}
++          </td>
++          {% endif %}
++        </tr>
++        {% endfor %}
++      </tbody>
++    </table>
++  </div>
++  {% else %}
++  <p class="muted">还没有调拨记录。门店之间调货时，由<b>调入店</b>在这里登记一笔即可。</p>
++  {% endif %}
++</div>
++{% endblock %}
+diff --git a/app/views_daily.py b/app/views_daily.py
+index 7716cf4..52d7301 100644
+--- a/app/views_daily.py
++++ b/app/views_daily.py
+@@ -258,7 +258,7 @@ def register_daily(app) -> None:
+             # 触客页「顺差串码」下拉：本店库存登记的在库顺差机（只读，不写库）
+             imei_options: List[Dict[str, Any]] = []
+             if editable and db_imei.user_in_imei_scope(conn, g.user):
+-                imei_options = db_imei.pool_picker(conn, str(store["name"] or ""))
++                imei_options = db_imei.pool_picker(conn, store["id"])
+             if request.method == "GET":
+                 raw_deal_id = request.args.get("deal_id") or ""
+                 edit_id = parse_int(raw_deal_id, None)
+diff --git a/app/views_imei.py b/app/views_imei.py
+index ea93589..6506b96 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ import csv
+ import io
+ import secrets
++from datetime import date
+ from io import BytesIO
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional
+@@ -472,6 +473,97 @@ def register_imei(app) -> None:
+             today_iso=db.today_local().isoformat(),
+         )
+ 
++    @app.route("/imei/transfer")
++    @login_required
++    def imei_transfer():
++        """调拨台账：调入店登记，管理员可撤销。只读列表对所有人开放（按 scope 过滤）。"""
++        with db.get_db() as conn:
++            if not db_imei.user_in_imei_scope(conn, g.user):
++                return Response("forbidden", status=403)
++            stores = accessible_stores(conn)
++            scope = request_scope(stores)
++            open_only = request.args.get("show", "open") != "all"
++            rows = db_imei.transfer_rows(
++                conn,
++                store_ids=scope["ids"] if scope["active"] else None,
++                open_only=open_only,
++            )
++            pool = db_imei.pool_rows(conn)
++            pool_by_imei = {str(r["imei"]): r for r in pool}
++        return render_template(
++            "imei_transfer.html",
++            rows=rows,
++            stores=stores,
++            scope=scope,
++            open_only=open_only,
++            can_write=_can_write(g.user["role"]),
++            is_admin=g.user["role"] == "admin",
++            pool_n=len(pool_by_imei),
++            today_iso=db.today_local().isoformat(),
++        )
++
++    @app.route("/imei/transfer", methods=["POST"])
++    @login_required
++    def imei_transfer_post():
++        """记一条调拨（调入店记）：串码 + 从哪店 + 哪天 + 说明。撤销只有管理员能做。"""
++        back = url_for("imei_transfer")
++        with db.get_db() as conn:
++            if not db_imei.user_in_imei_scope(conn, g.user):
++                return Response("forbidden", status=403)
++            if not _can_write(g.user["role"]):
++                flash("只读账号不能记调拨", "error")
++                return redirect(back)
++            action = (request.form.get("action") or "record").strip()
++            if action == "cancel":
++                if g.user["role"] != "admin":
++                    flash("只有管理员能撤销调拨", "error")
++                    return redirect(back)
++                tid = (request.form.get("transfer_id") or "").strip()
++                if not tid.isdigit():
++                    flash("撤销时传的调拨 id 不对", "error")
++                    return redirect(back)
++                if db_imei.cancel_transfer(
++                    conn, int(tid), user_id=g.user["id"], is_admin=True
++                ):
++                    flash("已撤销这条调拨，机器回到原店候选", "ok")
++                else:
++                    flash("这条调拨已经撤销过了", "warn")
++                return redirect(back)
++            imei = (request.form.get("imei") or "").strip()
++            to_raw = (request.form.get("to_store_id") or "").strip()
++            if not imei or not to_raw.isdigit():
++                flash("要填串码，并选调到哪家店", "error")
++                return redirect(back)
++            if not db.user_can_access_store(conn, g.user, int(to_raw)):
++                return Response("forbidden", status=403)
++            day_raw = (request.form.get("biz_date") or "").strip()
++            day = db.today_local()
++            if day_raw:
++                try:
++                    day = date.fromisoformat(day_raw[:10])
++                except ValueError:
++                    flash("日期格式不对", "error")
++                    return redirect(back)
++            from_raw = (request.form.get("from_store_id") or "").strip()
++            try:
++                result = db_imei.record_transfer(
++                    conn,
++                    imei=imei,
++                    to_store_id=int(to_raw),
++                    biz_date=day,
++                    from_store_id=int(from_raw) if from_raw.isdigit() else None,
++                    note=(request.form.get("note") or "").strip(),
++                    user_id=g.user["id"],
++                )
++            except ValueError as exc:
++                flash(str(exc), "error")
++                return redirect(back)
++        if result["created"]:
++            flash(f"已记调拨：{imei[-6:]} 调入 {day.isoformat()}", "ok")
++        else:
++            flash("这台已经调给本店了，不用重复记", "warn")
++        return redirect(back)
++
+     @app.route("/imei/report", methods=["POST"])
+     @login_required
+     def imei_report():
+diff --git a/docs/changelog.md b/docs/changelog.md
+index f4eb20c..63ff414 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,15 @@
+ ---
+ 
+ ## 2026-11-10
++- 串码调拨 V0.4.05（调入店记、只影响今天谁卖）：
++  - 新增「调拨台账」`/imei/transfer`：门店之间调货，由**调入店**记一笔（串码 + 调入店 + 从哪店 + 日期 + 说明）
++  - 调拨只影响触客下拉：**调入店的候选出现这几台，调出店的候选看不到**；成交仍记成交店，不影响垫资口径
++  - **不改库存归属**：`imei_todo.own_store` 一个字不动——明天导库存清单时以清单为准（写了也会被 UPSERT 覆盖）
++  - 失效规则：一旦导入了 `asof` 晚于调拨日的库存清单，这条调拨自动失效（记账时自动作废旧记录并写原因，历史行保留），页面上标「已由清单接管」
++  - 一台同时只能有一条生效调拨（`uniq_imei_transfer_open` 唯一索引兜底）；已卖出/不在池子的机器不许调
++  - 撤销只有管理员能做，只写 `cancelled_at/cancelled_by`、不删行；撤销后机器回到调出店候选
++  - 权限：`admin` / `filler` / `city` 可记（限自己有权限的店），`readonly` 只能看
++
+ - 触客选串码 V0.4.04（下拉只显示串码，机型颜色回填到「机型」）：
+   - 下拉选项文字改成**只有串码本身**，不再拼「尾号 · 机型 SKU」（用户 2026-11-10 拍板：串码那格只放串码，对机器上的标签最快）
+   - 选中一台后，机型和颜色**自动回填到「机型」那一栏**；门店不用再手打机型
+diff --git a/tests/test_decl.py b/tests/test_decl.py
+index cdb7628..858e2a0 100644
+--- a/tests/test_decl.py
++++ b/tests/test_decl.py
+@@ -342,7 +342,7 @@ def test_deal_picker_lists_only_own_stock(client):
+             ).encode(),
+             asof="2026-11-02",
+         )
+-        opts = db_imei.pool_picker(conn, own)
++        opts = db_imei.pool_picker(conn, _store_id())
+         assert {o["imei"] for o in opts} == {"861000000000001", "861000000000002"}
+         # 下拉只给串码本身，不带机型（机型由页面回填到「机型」栏）
+         assert "label" not in opts[0]
+@@ -466,3 +466,166 @@ def test_deal_picker_writes_model_when_picked(client):
+         row = conn.execute("SELECT model, imei FROM deal_posts ORDER BY id DESC LIMIT 1").fetchone()
+         assert row["model"] == "Y600 Pro全网通(12+512G) 浮光金"
+         assert row["imei"] == "861000000000041"
++
++
++# ---- 调拨（V0.4.05）：调入店记，只影响触客下拉，不改库存归属 -------------------
++
++OWN = "示例市甲街vivo体验店"
++OTHER = "示例市乙街vivo专卖店"
++
++
++def _import_two_stores(client):
++    """甲店一台 + 乙店一台，都在库顺差。"""
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"862000000000001,{OWN},S60元气版,小李,2026-11-01,移动顺差\n"
++                f"862000000000002,{OTHER},Y600 Pro,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++
++
++def _sid(code):
++    with db.get_db() as conn:
++        return conn.execute("SELECT id FROM stores WHERE code=?", (code,)).fetchone()["id"]
++
++
++def test_transfer_moves_picker_both_ways(client):
++    """调入店的候选出现这台，调出店的候选看不到它。"""
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    with db.get_db() as conn:
++        before_b = {o["imei"] for o in db_imei.pool_picker(conn, b)}
++        assert "862000000000001" not in before_b  # 乙店本来就看不到甲店那台
++        res = db_imei.record_transfer(
++            conn, imei="862000000000001", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++        )
++        assert res["created"] is True
++        assert "862000000000001" in {o["imei"] for o in db_imei.pool_picker(conn, b)}
++        assert "862000000000001" not in {o["imei"] for o in db_imei.pool_picker(conn, a)}
++        # 不写 imei_todo：归属仍是甲店
++        own = conn.execute(
++            "SELECT own_store FROM imei_todo WHERE imei='862000000000001'"
++        ).fetchone()["own_store"]
++        assert own == OWN
++
++
++def test_transfer_cancel_returns_to_origin(client):
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    with db.get_db() as conn:
++        tid = db_imei.record_transfer(
++            conn, imei="862000000000001", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++        )["id"]
++        assert db_imei.cancel_transfer(conn, tid, user_id=1, is_admin=True) is True
++        assert "862000000000001" in {o["imei"] for o in db_imei.pool_picker(conn, a)}
++        assert "862000000000001" not in {o["imei"] for o in db_imei.pool_picker(conn, b)}
++        assert conn.execute("SELECT COUNT(*) FROM imei_transfer").fetchone()[0] == 1  # 不删行
++
++
++def test_transfer_cancel_requires_admin(client):
++    _import_two_stores(client)
++    with db.get_db() as conn:
++        tid = db_imei.record_transfer(
++            conn, imei="862000000000001", to_store_id=_sid("store-beta"),
++            biz_date=date(2026, 11, 2), user_id=1
++        )["id"]
++        with pytest.raises(PermissionError):
++            db_imei.cancel_transfer(conn, tid, user_id=1, is_admin=False)
++
++
++def test_transfer_rejects_when_already_transferred(client):
++    """同一台同时只能有一条生效调拨：调给乙后再调给甲要报错，调回乙是幂等。"""
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    with db.get_db() as conn:
++        db_imei.record_transfer(
++            conn, imei="862000000000001", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++        )
++        same = db_imei.record_transfer(
++            conn, imei="862000000000001", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++        )
++        assert same["created"] is False and same["reason"] == "same_target"
++        with pytest.raises(ValueError):
++            db_imei.record_transfer(
++                conn, imei="862000000000001", to_store_id=a, biz_date=date(2026, 11, 2), user_id=1
++            )
++
++
++def test_transfer_rejects_sold_or_unknown_imei(client):
++    """已卖掉的机器、池子里没有的串码，都不许调。"""
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    with db.get_db() as conn:
++        # 先把甲店那台卖掉（成交 → 声明）
++        deal_id = _deal(conn, store_id=a, imei="862000000000001", phone="15500000061")
++        assert db_decl.deal_decl(conn, deal_id) is not None
++        with pytest.raises(ValueError):
++            db_imei.record_transfer(
++                conn, imei="862000000000001", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++            )
++        with pytest.raises(ValueError):
++            db_imei.record_transfer(
++                conn, imei="869999999999999", to_store_id=b, biz_date=date(2026, 11, 2), user_id=1
++            )
++
++
++def test_transfer_page_records_and_lists(client):
++    """真实路由：门店账号在调拨页记一笔，列表能看到；只读账号不能记。"""
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    _login(client, "alpha", "123456")
++    page = client.get("/imei/transfer").get_data(as_text=True)
++    assert "调拨台账" in page
++    # 乙店那台调进甲店（甲店账号登记，调入店记）
++    resp = client.post(
++        "/imei/transfer",
++        data={
++            "imei": "862000000000002",
++            "to_store_id": str(a),
++            "biz_date": "2026-11-02",
++            "note": "从乙店调来",
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    assert "已记调拨" in resp.get_data(as_text=True)
++    with db.get_db() as conn:
++        row = conn.execute("SELECT * FROM imei_transfer").fetchone()
++        assert row["imei"] == "862000000000002" and int(row["to_store_id"]) == a
++        assert row["from_store"] == OTHER  # 按库存清单自动认调出店
++        assert int(row["from_store_id"]) == b
++
++
++def test_transfer_expires_after_next_stock_snapshot(client):
++    """调拨只在「快照还没走到调拨日之后」时生效；新清单一到，归属以清单为准。"""
++    _import_two_stores(client)
++    a, b = _sid("store-alpha"), _sid("store-beta")
++    with db.get_db() as conn:
++        db_imei.record_transfer(
++            conn, imei="862000000000002", to_store_id=a, biz_date=date(2026, 11, 2), user_id=1
++        )
++        assert "862000000000002" in {o["imei"] for o in db_imei.pool_picker(conn, a)}
++        assert "862000000000002" not in {o["imei"] for o in db_imei.pool_picker(conn, b)}
++        # 次日库存清单（asof=11-03）把归属仍写成乙店 → 调拨不再影响候选
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"862000000000002,{OTHER},Y600 Pro,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-03",
++        )
++        assert "862000000000002" in {o["imei"] for o in db_imei.pool_picker(conn, b)}
++        assert "862000000000002" not in {o["imei"] for o in db_imei.pool_picker(conn, a)}
++        row = db_imei.transfer_rows(conn)[0]
++        assert row["taken_over"] == 1
++        # 接管后允许再调一次（不会撞唯一索引）
++        again = db_imei.record_transfer(
++            conn, imei="862000000000002", to_store_id=a, biz_date=date(2026, 11, 3), user_id=1
++        )
++        assert again["created"] is True

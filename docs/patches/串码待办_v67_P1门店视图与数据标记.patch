@@ -1,0 +1,381 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 6cf0990..f684e4e 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -267,6 +267,7 @@ _SCHEMA_STMTS = (
+         strength TEXT NOT NULL DEFAULT '',
+         evidence TEXT NOT NULL DEFAULT '',
+         pos_biz_type TEXT NOT NULL DEFAULT '',
++        data_flag TEXT NOT NULL DEFAULT '',
+         user_type TEXT NOT NULL DEFAULT '本地移动',
+         manual_activated_at TEXT NOT NULL DEFAULT '',
+         asof TEXT NOT NULL DEFAULT '',
+@@ -330,6 +331,7 @@ _ADDED_COLUMNS = {
+     "own_store": "TEXT NOT NULL DEFAULT ''",
+     "dispatch_store": "TEXT NOT NULL DEFAULT ''",
+     "pos_biz_type": "TEXT NOT NULL DEFAULT ''",
++    "data_flag": "TEXT NOT NULL DEFAULT ''",
+     "user_type": "TEXT NOT NULL DEFAULT '本地移动'",
+     "manual_activated_at": "TEXT NOT NULL DEFAULT ''",
+     # 1 = 2026-11 存量宽限（用库里 remain_days，不随今天跳变）；2 = 新导入，按起算日+7 实时算。
+@@ -356,6 +358,7 @@ _COLUMNS = {
+     "strength": ("strength", "证据强度"),
+     "evidence": ("evidence", "证据"),
+     "pos_type": ("pos_biz_type", "POS业务类型", "业务类型", "合约类型", "合约名称"),
++    "data_flag": ("data_flag", "数据标记"),
+     "tag": ("串码标签", "标签"),
+     "city": ("市", "城市"),
+ }
+@@ -560,6 +563,9 @@ def import_rows(
+             if stock_mode
+             else ""
+         )
++        # data_flag 只在 CSV 真含「数据标记」列时写：INSERT 带上，DO UPDATE 才更新；
++        # 没有该列就用默认 ''，DO UPDATE 不碰 data_flag，保住库里的原值（回填走独立 UPDATE）。
++        data_flag_set = ", data_flag=excluded.data_flag" if cols["data_flag"] else ""
+         # rule_ver 故意不在 UPSERT 里更新：老行永远保持 1，重导不能把存量升成 2，
+         # 否则 11-16 宽限当天就失效、27 台会跳成逾期。只有全新 IMEI 的 INSERT 写 2。
+         cur = conn.execute(
+@@ -567,8 +573,9 @@ def import_rows(
+             INSERT INTO imei_todo(
+                 imei, status, store_id, sold_store, own_store, dispatch_store,
+                 model, sp, sold_day, age_days, remain_days,
+-                stage, state, strength, evidence, pos_biz_type, asof, rule_ver, seen, updated_at
+-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 1, ?)
++                stage, state, strength, evidence, pos_biz_type, data_flag,
++                asof, rule_ver, seen, updated_at
++            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 1, ?)
+             ON CONFLICT(imei) DO UPDATE SET
+                 status=excluded.status, store_id=excluded.store_id,
+                 sold_store=excluded.sold_store, own_store=excluded.own_store,
+@@ -577,7 +584,7 @@ def import_rows(
+                 sold_day=excluded.sold_day, age_days=excluded.age_days,
+                 remain_days=excluded.remain_days, stage=excluded.stage,
+                 state=excluded.state, strength=excluded.strength,
+-                evidence=excluded.evidence, pos_biz_type=excluded.pos_biz_type,
++                evidence=excluded.evidence, pos_biz_type=excluded.pos_biz_type{data_flag_set},
+                 asof=excluded.asof,
+                 seen=1, updated_at=excluded.updated_at{conflict_guard}
+             """,
+@@ -598,6 +605,7 @@ def import_rows(
+                 _text(row.get(cols["strength"]), 20) if cols["strength"] else "",
+                 _text(row.get(cols["evidence"]), 200) if cols["evidence"] else "",
+                 _text(row.get(cols["pos_type"]), 40) if cols["pos_type"] else "",
++                _text(row.get(cols["data_flag"]), 200) if cols["data_flag"] else "",
+                 stamp,
+                 now,
+             ),
+@@ -617,6 +625,31 @@ def import_rows(
+     }
+ 
+ 
++def update_data_flags(
++    conn: sqlite3.Connection,
++    pairs: Sequence[Tuple[str, str]],
++) -> Dict[str, int]:
++    """独立回填 `data_flag`：只 SET 这一列，不碰 seen / rule_ver / remain_days / asof / updated_at。
++
++    pairs = [(imei, data_flag), ...]。回填源不完整时只更命中的行，未命中的原样保留。
++    事务提交；返回 {updated, missed}。绝不打印完整串码清单。
++    """
++    ensure(conn)
++    updated = 0
++    missed = 0
++    begin_immediate(conn)
++    for imei, flag in pairs:
++        cur = conn.execute(
++            "UPDATE imei_todo SET data_flag=? WHERE imei=?",
++            (_text(flag, 200), _text(imei, 32)),
++        )
++        if cur.rowcount > 0:
++            updated += 1
++        else:
++            missed += 1
++    return {"updated": updated, "missed": missed}
++
++
+ def latest_reports(
+     conn: sqlite3.Connection, imeis: Sequence[str]
+ ) -> Dict[str, Dict[str, Any]]:
+diff --git a/app/templates/imei.html b/app/templates/imei.html
+index 4ecc671..0855a60 100644
+--- a/app/templates/imei.html
++++ b/app/templates/imei.html
+@@ -38,6 +38,7 @@
+         </td>
+         <td>{{ row.state }}{% if row.strength and row.strength != '无' %}<div class="muted">{{ row.strength }}</div>{% endif %}
+           {% if row.act_state %}<div><span class="chip">{{ row.user_type }}{% if row.act_state == '待激活' %}·待激活{% else %}·已激活 {{ row.manual_activated_at[5:] }}{% endif %}</span></div>{% endif %}
++          {% if row.data_flag %}<div><span class="chip">{{ row.data_flag }}</span></div>{% endif %}
+         </td>
+         <td>
+           {% if row.report_action %}
+@@ -140,7 +141,7 @@
+ 
+ <div class="kpi-row">
+   <div class="kpi">
+-    <div class="muted">待办</div>
++    <div class="muted">已售未办（最新清单内）</div>
+     <div class="kpi-num">{{ cards.open }}</div>
+     <div class="muted">{{ cards.stores }} 家店在跟</div>
+   </div>
+@@ -181,7 +182,7 @@
+ <p class="muted">
+   <a href="{{ url_for('imei_carryover') }}">11-16 存量结转清单{% if carryover_n %}（{{ carryover_n }} 台）{% endif %}</a>
+   · <a href="{{ url_for('imei_export_carryover') }}">导出 CSV</a>
+-  —— 2026-11-09 前导入的存量（rule_ver=1），含清单剩余天数和截至日。
++  —— 2026-11-09 前导入的存量（rule_ver=1），含清单剩余天数和截至日；不在最新清单的机器也在这里（标「不在最新清单」）。
+ </p>
+ <p class="muted">
+   <a href="{{ url_for('imei_review') }}">异地异网超 30 天未激活核实清单{% if review_n %}（{{ review_n }} 台）{% endif %}</a>
+diff --git a/app/templates/imei_carryover.html b/app/templates/imei_carryover.html
+index 1213df2..724ab72 100644
+--- a/app/templates/imei_carryover.html
++++ b/app/templates/imei_carryover.html
+@@ -39,6 +39,7 @@
+           <th>阶段</th>
+           <th>清单状态</th>
+           <th>标记</th>
++          <th>数据标记</th>
+           <th>门店自报</th>
+           <th>清单截至</th>
+           <th>最新清单</th>
+@@ -64,6 +65,7 @@
+               <span class="muted">本地移动</span>
+             {% endif %}
+           </td>
++          <td>{% if row.data_flag %}<span class="chip">{{ row.data_flag }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+           <td>
+             {% if row.report_action %}
+               <span class="chip">{{ row.report_action }}</span>
+diff --git a/app/views_imei.py b/app/views_imei.py
+index 1aff6bd..1645000 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -263,6 +263,7 @@ def register_imei(app) -> None:
+                 "客户类型",
+                 "手动激活日",
+                 "标记状态",
++                "数据标记",
+                 "门店自报",
+                 "报人",
+                 "自报时间",
+@@ -285,6 +286,7 @@ def register_imei(app) -> None:
+                     row["user_type"],
+                     row["manual_activated_at"],
+                     row["act_state"],
++                    row.get("data_flag", ""),
+                     row["report_action"] or "",
+                     row["reporter"] or "",
+                     (row["report_at"] or "")[:16],
+@@ -519,6 +521,7 @@ def register_imei(app) -> None:
+                 "客户类型",
+                 "手动激活日",
+                 "标记状态",
++                "数据标记",
+                 "生效剩余天数",
+                 "清单截至",
+             ]
+@@ -538,6 +541,7 @@ def register_imei(app) -> None:
+                     row["user_type"],
+                     row["manual_activated_at"],
+                     row["act_state"],
++                    row.get("data_flag", ""),
+                     row["remain_eff"],
+                     (row["asof"] or "")[:10],
+                 ]
+diff --git a/docs/changelog.md b/docs/changelog.md
+index 6565e75..e35d038 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,13 @@
+ ---
+ 
+ ## 2026-11-09
++- 串码待办 V0.3.67（P1-1 门店全量视图 + P1-2 数据标记落库）：
++  - 门店待办页「待办」统计卡改名「已售未办（最新清单内）」：口径只认 `seen=1`（在最新清单里），不再按自然月切；不在最新清单的机器（`seen=0`）只在管理员「11-16 存量结转清单」里出现（文案已写明）
++  - `imei_todo` 新增 `data_flag`（数据标记）列：老库 `ensure()` 自动补列、默认空；回填走独立 `UPDATE`（`db_imei.update_data_flags`），只改这一列，不碰 `seen` / `rule_ver` / `remain_days` / `asof` / `updated_at`
++  - 导入只在 CSV 真含「数据标记」列时才写 `data_flag`；没有该列就不碰库里原值（不会被重导清掉）
++  - `/imei/export/todo`、`/imei/export/carryover` 导出多「数据标记」列；待办页与结转清单页非空时显示 chip
++  - 补测试：跨自然月 `seen=1` 仍可见、`seen=0` 任何日期不可见；数据标记导入 / 回填 / 导出各自钉死
++- 店员有感：待办统计卡改成「已售未办（最新清单内）」，带标记的机器多一个「数据标记」chip（多数店员看不到）
+ - 串码待办 V0.3.66（管理员三件套）：
+   - 新增「11-16 存量结转清单」（`/imei/carryover`）：列全部 `rule_ver=1` 的存量（生产 91 台，其中 13 台已不在最新清单，单独标出来），带清单剩余天数、截至日、标记和门店自报，可导出 CSV；剩余天数仍按清单冻住，不随日期递减
+   - 「已激活」必须填真实激活日期：不再默认今天，空日期 / 未来日期 / 早于售出日都会被拦；只记日期，不用上传照片
+diff --git a/tests/test_imei.py b/tests/test_imei.py
+index fde3380..a986431 100644
+--- a/tests/test_imei.py
++++ b/tests/test_imei.py
+@@ -944,9 +944,9 @@ def test_admin_export_todo_carries_mark_columns(client):
+     assert resp.status_code == 200
+     body = resp.get_data().decode("utf-8-sig")
+     lines = body.strip().splitlines()
+-    assert lines[0].split(",")[9:13] == ["客户类型", "手动激活日", "标记状态", "生效剩余天数"]
++    assert lines[0].split(",")[9:14] == ["客户类型", "手动激活日", "标记状态", "数据标记", "生效剩余天数"]
+     row = {line.split(",")[0]: line.split(",") for line in lines[1:]}["860000000000440"]
+-    assert row[9] == "本地移动" and row[10] == "2026-11-01" and row[11] == "已激活" and row[12] == "6"
++    assert row[9] == "本地移动" and row[10] == "2026-11-01" and row[11] == "已激活" and row[12] == "" and row[13] == "6"
+     # 非管理员不给导
+     _login(client, "alpha")
+     assert client.get("/imei/export/todo").status_code == 302
+@@ -1710,3 +1710,161 @@ def test_carryover_and_marks_are_admin_only(client):
+     assert client.get("/imei/carryover").status_code == 302
+     assert client.get("/imei/export/carryover").status_code == 302
+     assert client.get("/imei/marks").status_code == 302
++
++
++# ---- V0.3.67：P1-1 门店全量视图（只认 seen=1，不按自然月切）+ P1-2 data_flag 落库 ----
++
++
++def _flag_head():
++    return "imei,store,model,sp,day,age,remain,stage,state,strength,evidence,数据标记\n"
++
++
++def _flag_row(imei, store, flag, remain=3):
++    return _row(imei, store, remain=remain) + "," + flag
++
++
++def _upload_flag(client, *rows, asof="2026-11-02"):
++    data = BytesIO((_flag_head() + "".join(r + "\n" for r in rows)).encode("utf-8"))
++    return client.post(
++        "/imei/import",
++        data={"csv_file": (data, "todo.csv"), "asof": asof},
++        content_type="multipart/form-data",
++        follow_redirects=True,
++    )
++
++
++def test_todo_keeps_seen1_across_month_boundary(client, monkeypatch):
++    """P1-1：门店边界只认 seen=1，不按自然月切。10-31 卖的、seen=1 的机器，
++    哪怕「今天」滚到 12-01 也在待办里；seen=0 的机器任何日期都不可见。"""
++    _login(client)
++    _upload(
++        client,
++        f"860000000000901,{ALPHA},Y600 Pro,小李,2026-10-31,2,3,D3-6,确认未办,无,",
++        f"860000000000902,{ALPHA},Y600 Pro,小李,2026-10-31,2,3,D3-6,确认未办,无,",
++    )
++    # 第二次只导一台：901 还在最新清单（seen=1），902 被标 seen=0（不在最新清单）
++    _upload(client, f"860000000000901,{ALPHA},Y600 Pro,小李,2026-10-31,2,3,D3-6,确认未办,无,")
++    monkeypatch.setattr(db_imei, "today_local", lambda: date(2026, 12, 1))
++    with db.get_db() as conn:
++        ids = [r["id"] for r in conn.execute("SELECT id FROM stores WHERE code='store-alpha'")]
++        imeis = {r["imei"] for r in db_imei.todo_rows(conn, ids, show="open")}
++        seen = {
++            r["imei"]: r["seen"]
++            for r in conn.execute(
++                "SELECT imei, seen FROM imei_todo WHERE imei IN ('860000000000901','860000000000902')"
++            )
++        }
++    assert seen == {"860000000000901": 1, "860000000000902": 0}
++    assert "860000000000901" in imeis
++    assert "860000000000902" not in imeis
++
++
++def test_page_kpi_label_says_latest_list_not_month(client):
++    """P1-1：待办统计卡写「已售未办（最新清单内）」，不写「本月」。"""
++    _login(client)
++    _upload(client, _row("860000000000903", ALPHA))
++    page = client.get("/imei").get_data(as_text=True)
++    assert "已售未办（最新清单内）" in page
++
++
++def test_import_with_data_flag_column_sets_flag(client):
++    """P1-2：CSV 真含「数据标记」列时才写 data_flag（多值用「；」原样保留）。"""
++    _login(client)
++    resp = _upload_flag(client, _flag_row("860000000000821", ALPHA, "台账无此串码；二销"))
++    assert "入库 1 台" in resp.get_data(as_text=True)
++    with db.get_db() as conn:
++        row = conn.execute(
++            "SELECT data_flag, seen, rule_ver FROM imei_todo WHERE imei='860000000000821'"
++        ).fetchone()
++    assert row["data_flag"] == "台账无此串码；二销"
++    assert row["seen"] == 1 and row["rule_ver"] == 2
++
++
++def test_import_without_data_flag_column_preserves_flag(client):
++    """P1-2：没有「数据标记」列的重导不清掉库里已回填的标记。"""
++    _login(client)
++    _upload_flag(client, _flag_row("860000000000822", ALPHA, "台账无此串码"))
++    _upload(client, _row("860000000000822", ALPHA, remain=5))
++    with db.get_db() as conn:
++        row = conn.execute(
++            "SELECT data_flag, remain_days FROM imei_todo WHERE imei='860000000000822'"
++        ).fetchone()
++    assert row["data_flag"] == "台账无此串码"
++    assert row["remain_days"] == 5
++
++
++def test_update_data_flags_only_touches_flag(client):
++    """P1-2：独立回填只改 data_flag，seen / rule_ver / remain_days / sold_day / asof / updated_at 全不变。"""
++    _login(client)
++    _upload(client, _row("860000000000811", ALPHA), _row("860000000000812", ALPHA))
++    frozen = ("seen", "rule_ver", "remain_days", "sold_day", "asof", "updated_at")
++    with db.get_db() as conn:
++        before = {
++            r["imei"]: tuple(r[k] for k in frozen)
++            for r in conn.execute(
++                "SELECT * FROM imei_todo WHERE imei IN ('860000000000811','860000000000812')"
++            )
++        }
++        res = db_imei.update_data_flags(
++            conn, [("860000000000811", "台账无此串码"), ("860000000000999", "二销")]
++        )
++    assert res == {"updated": 1, "missed": 1}
++    with db.get_db() as conn:
++        after = {
++            r["imei"]: tuple(r[k] for k in frozen)
++            for r in conn.execute(
++                "SELECT * FROM imei_todo WHERE imei IN ('860000000000811','860000000000812')"
++            )
++        }
++        flags = {
++            r["imei"]: r["data_flag"]
++            for r in conn.execute(
++                "SELECT imei, data_flag FROM imei_todo WHERE imei IN ('860000000000811','860000000000812')"
++            )
++        }
++    assert after == before
++    assert flags == {"860000000000811": "台账无此串码", "860000000000812": ""}
++
++
++def test_update_data_flags_multivalue_and_empty(client):
++    """P1-2：多值用「；」原样存；空标记也是合法回填（清回空）。"""
++    _login(client)
++    _upload(client, _row("860000000000813", ALPHA))
++    with db.get_db() as conn:
++        db_imei.update_data_flags(conn, [("860000000000813", "台账无此串码；二销")])
++        flag = conn.execute(
++            "SELECT data_flag FROM imei_todo WHERE imei='860000000000813'"
++        ).fetchone()["data_flag"]
++    assert flag == "台账无此串码；二销"
++    with db.get_db() as conn:
++        db_imei.update_data_flags(conn, [("860000000000813", "")])
++        flag = conn.execute(
++            "SELECT data_flag FROM imei_todo WHERE imei='860000000000813'"
++        ).fetchone()["data_flag"]
++    assert flag == ""
++
++
++def test_export_todo_and_carryover_include_data_flag_column(client):
++    """P1-2：待办导出与结转导出都带「数据标记」列；结转只含 rule_ver=1。"""
++    _login(client)
++    _upload_flag(
++        client,
++        _flag_row("860000000000831", ALPHA, "台账无此串码"),
++        _flag_row("860000000000832", ALPHA, "二销"),
++    )
++    _insert_legacy("860000000000833", sold_day="2026-10-31", age_days=7, remain_days=0)
++    with db.get_db() as conn:
++        db_imei.update_data_flags(conn, [("860000000000833", "台账无此串码；二销")])
++
++    todo = client.get("/imei/export/todo")
++    assert todo.status_code == 200
++    body = todo.get_data().decode("utf-8-sig")
++    assert "数据标记" in body
++    assert "台账无此串码" in body and "二销" in body
++
++    carry = client.get("/imei/export/carryover")
++    assert carry.status_code == 200
++    cbody = carry.get_data().decode("utf-8-sig")
++    assert "数据标记" in cbody
++    assert "台账无此串码；二销" in cbody
++    assert "860000000000831" not in cbody and "860000000000832" not in cbody

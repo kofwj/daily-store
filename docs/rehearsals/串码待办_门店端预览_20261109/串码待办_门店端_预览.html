@@ -1,0 +1,3094 @@
+<!DOCTYPE html><html lang="zh-CN"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>串码待办 · 顺差合约</title>
+  <style>:root {
+  --bg: #f5f6f8;
+  --paper: #ffffff;
+  --ink: #111827;
+  --muted: #6b7280;
+  --line: #e6e8ec;
+  --line-strong: #d1d5db;
+  --accent: #111827;
+  --accent-soft: #f3f4f6;
+  --ok: #067647;
+  --ok-bg: #ecfdf3;
+  --err: #b42318;
+  --err-bg: #fef3f2;
+  --warn: #b54708;
+  --warn-bg: #fffaeb;
+  --info: #175cd3;
+  --info-bg: #eff8ff;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --header-h: 56px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  font-family: Inter, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
+    "Noto Sans SC", system-ui, sans-serif;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body { min-height: 100vh; -webkit-font-smoothing: antialiased; }
+a { color: var(--ink); text-decoration: none; }
+a:hover { color: #374151; }
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  min-height: var(--header-h);
+  padding: 0 20px;
+  background: rgba(255, 255, 255, 0.9);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: saturate(180%) blur(12px);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.app-ver {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  letter-spacing: 0;
+}
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.nav a, .nav .logout-form button {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+.nav a:hover { background: var(--accent-soft); color: var(--ink); }
+.nav a.active { background: var(--accent-soft); color: var(--ink); font-weight: 600; }
+.nav .logout-form { display: inline; margin: 0; }
+.nav .logout-form button {
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.nav .logout-form button:hover { background: var(--accent-soft); color: var(--ink); }
+.backup-restore-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.backup-restore-form input[type="password"] {
+  width: 8.5rem;
+  padding: 6px 8px;
+}
+.nav .short { display: none; }
+.who {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  white-space: nowrap;
+}
+
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+.policy-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
+.policy-nav { display: grid; gap: 4px; }
+.policy-nav a {
+  padding: 8px 10px; border-radius: 8px; color: var(--muted);
+  border: 1px solid transparent; display: flex; justify-content: space-between; gap: 8px;
+}
+.policy-nav a.active { background: var(--ink); color: #fff; font-weight: 600; }
+.policy-article { min-width: 0; }
+.policy-article-head h2 { margin: 0 0 4px; }
+.policy-body { line-height: 1.7; overflow-x: auto; }
+.policy-body h2, .policy-body h3 { margin: 16px 0 8px; }
+.policy-body ul, .policy-body ol { padding-left: 1.3em; }
+.policy-body table {
+  width: max-content; max-width: 100%; border-collapse: collapse;
+  margin: 12px 0; font-size: 12px; table-layout: auto;
+}
+.policy-body th, .policy-body td {
+  border: 1px solid var(--line); padding: 6px 8px; text-align: center;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+  vertical-align: middle; max-width: 9em;
+}
+.policy-body th { background: #f3f4f6; font-weight: 650; }
+.policy-add, .policy-body ins {
+  color: #067647; background: #dcfce7; font-weight: 650; padding: 0 2px; border-radius: 3px;
+}
+.policy-del, .policy-body del, .policy-body s, .policy-body strike {
+  color: #b42318; background: #fee2e2; text-decoration: line-through;
+  padding: 0 2px; border-radius: 3px;
+}
+.policy-diff { margin-top: 16px; }
+.policy-diff summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; }
+.sun-editor { border-radius: 8px; }
+@media (max-width: 800px) {
+  .policy-layout { grid-template-columns: 1fr; }
+  .policy-nav { display: flex; gap: 8px; overflow: auto; }
+  .policy-nav a { white-space: nowrap; }
+}
+body.settings-body .wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 20px 64px;
+}
+body.settings-body .settings {
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 20px;
+}
+/* 统一页头：无框标题 + 筛选同行右对齐；有 KPI 放标题下方。 */
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.page-head > h1 { margin: 0 0 4px; }
+.page-head .page-title h1 { margin: 0 0 4px; }
+.page-head .page-title p { margin: 0; }
+.page-head .page-filters { margin: 0; }
+.card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 18px 18px 16px;
+  margin-bottom: 14px;
+}
+h1, h2, h3 { margin: 0 0 8px; font-weight: 650; letter-spacing: -0.03em; }
+h1 { font-size: 22px; }
+h2 { font-size: 15px; }
+.muted { color: var(--muted); font-size: 13px; line-height: 1.55; }
+
+.flash { list-style: none; padding: 0; margin: 0 0 14px; }
+.flash li { padding: 10px 12px; border-radius: var(--radius-sm); margin-bottom: 8px; font-size: 13px; }
+.flash .ok { background: var(--ok-bg); color: var(--ok); }
+.flash .error { background: var(--err-bg); color: var(--err); }
+.flash-inline { margin: 8px 0 0; padding: 8px 10px; border-radius: var(--radius-sm); font-size: 13px; }
+.flash-inline.ok { background: var(--ok-bg); color: var(--ok); }
+.flash-inline.warn { background: var(--warn-bg); color: var(--warn); }
+
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
+input, select, textarea, button { font: inherit; color: var(--ink); }
+input:not([type]), input[type="text"], input[type="password"], input[type="number"], input[type="date"], input[type="month"], select, textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  outline: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: #111827;
+  box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
+}
+textarea {
+  min-height: 220px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: #fafafa;
+}
+button, .btn {
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+}
+button:hover, .btn:hover { background: #1f2937; }
+.copy-btn { min-width: 148px; height: 40px; }
+button.secondary, .btn.secondary { background: #374151; }
+button.ghost, .btn.ghost {
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+button.ghost:hover, .btn.ghost:hover { background: var(--accent-soft); }
+.field { min-width: 160px; flex: 1; }
+
+.section-title {
+  margin: 20px 0 8px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.metric {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.metric:last-of-type { border-bottom: 0; }
+.metric .name { font-size: 14px; }
+.metric .cum { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.metric .hint { font-size: 11px; color: #94a3b8; line-height: 1.4; margin-top: 2px; }
+.metric input { text-align: center; font-variant-numeric: tabular-nums; font-size: 16px; }
+.stepper { display: flex; align-items: center; gap: 6px; }
+.stepper input { width: 64px; padding: 10px 6px; }
+.stepper .step {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 22px;
+  line-height: 1;
+  flex: 0 0 44px;
+}
+.desktop-save { display: flex; }
+.sticky-save { display: none; }
+.forecast-kpi.ok { background: var(--ok-bg); }
+.forecast-kpi.bad { background: var(--warn-bg); }
+
+.toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  background: var(--accent-soft);
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.chip-mobile {
+  background: #e0f2fe;
+  color: #0369a1;
+  margin-left: 6px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+/* KPI 行作为头部区结尾: 顶部留小间隙, 底部统一 16px 再进正文卡片(与 .page-head 一致) */
+.kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 12px; margin-bottom: 16px; }
+.kpi { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fafafa; }
+.kpi-num { font-size: 20px; font-weight: 650; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; align-items: center; }
+.preset-row button.active,
+.review-switch button.active {
+  background: #1d4ed8; color: #fff; border-color: #1d4ed8;
+}
+.review-switch { margin: 8px 0 10px; }
+.kpi-ok { background: #ecfdf5; border-color: #a7f3d0; }
+.kpi-warn { background: #fff7ed; border-color: #fed7aa; }
+.insight-store { font-weight: 600; }
+.insight-stores .insight-metric,
+.insight-stores .insight-metric-h {
+  white-space: nowrap;
+}
+.insight-metric {
+  font-variant-numeric: tabular-nums;
+}
+.insight-month {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.insight-week-line {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.insight-week-line .insight-now {
+  font-weight: 500;
+  margin-right: 4px;
+}
+.insight-now {
+  font-weight: 650;
+  margin-right: 6px;
+}
+.insight-table-wrap { overflow-x: auto; }
+.delta {
+  display: inline-block;
+  min-width: 2.4em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.delta.up { background: #ecfdf3; color: #067647; }
+.delta.down { background: #fef3f2; color: #b42318; }
+.delta.flat { background: #f3f4f6; color: #6b7280; }
+.insight-flags { margin-top: 3px; white-space: nowrap; }
+.insight-flags .flag {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+.insight-flags .flag-miss { background: #ffedd5; color: #9a3412; }
+.insight-flags .flag-lag { background: #f3f4f6; color: #4b5563; }
+.row-miss td { background: #fff7ed; }
+.row-lag td { background: #f8fafc; }
+table.data td.up { color: #166534; }
+table.data td.down { color: #9f1239; }
+@media (max-width: 800px) {
+  .kpi-row { grid-template-columns: 1fr 1fr; }
+  .page-head { flex-direction: column; align-items: stretch; gap: 10px; }
+  .page-head .page-filters { width: 100%; }
+  .filter { min-width: 0; flex: 1 1 100%; }
+}
+.check input { width: auto; }
+
+table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.data th, table.data td {
+  border-bottom: 1px solid var(--line);
+  padding: 9px 8px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+table.data th { color: var(--muted); font-weight: 550; font-size: 12px; }
+table.data th:first-child, table.data td:first-child { text-align: left; }
+table.data.insight-week {
+  width: 100%;
+}
+table.data.insight-week th,
+table.data.insight-week td {
+  text-align: center;
+  vertical-align: middle;
+  padding: 10px 14px;
+}
+table.data.insight-week th:first-child,
+table.data.insight-week td:first-child {
+  text-align: left;
+  width: 18%;
+  padding-left: 4px;
+  padding-right: 16px;
+}
+table.data.insight-stores {
+  width: 100%;
+  table-layout: auto;
+}
+table.data.insight-stores th,
+table.data.insight-stores td {
+  text-align: center;
+  vertical-align: middle;
+  padding: 10px 14px;
+}
+table.data.insight-stores th:first-child,
+table.data.insight-stores td:first-child {
+  text-align: left;
+  vertical-align: top;
+  width: 18%;
+  min-width: 8em;
+  padding-left: 4px;
+  padding-right: 16px;
+}
+table.data.insight-stores th:nth-child(2),
+table.data.insight-stores td:nth-child(2),
+table.data.insight-stores th:nth-child(3),
+table.data.insight-stores td:nth-child(3) {
+  color: var(--muted);
+  white-space: nowrap;
+  width: 12%;
+}
+table.data.insight-stores .insight-metric-h,
+table.data.insight-stores .insight-metric {
+  text-align: center;
+  vertical-align: top;
+}
+.progress { height: 4px; background: #eef0f3; border-radius: 99px; overflow: hidden; margin-top: 4px; }
+.progress > span { display: block; height: 100%; background: var(--ink); }
+
+.login-page {
+  min-height: 100vh;
+  background:
+    radial-gradient(900px 420px at 12% -10%, rgba(37, 99, 235, 0.10), transparent 58%),
+    radial-gradient(700px 360px at 110% 8%, rgba(245, 158, 11, 0.12), transparent 52%),
+    var(--bg);
+}
+.login-page .wrap {
+  max-width: 420px;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 32px 18px calc(32px + var(--safe-bottom));
+}
+.login-shell { width: 100%; }
+.login-mark {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 4px 18px;
+}
+.login-logo {
+  height: 44px;
+  min-width: 72px;
+  padding: 0 12px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #111827;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  box-shadow: 0 10px 24px rgba(17, 24, 39, 0.18);
+}
+.login-kicker {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+.login-mark h1 {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.login {
+  margin: 0;
+  padding: 24px 22px 20px;
+  box-shadow: 0 16px 40px rgba(17, 24, 39, 0.06);
+}
+.login-lead {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.login form { display: grid; gap: 14px; }
+.login-field { display: grid; gap: 6px; margin: 0; }
+.login-field span { font-size: 12px; color: var(--muted); font-weight: 500; }
+.login-field input,
+.login-field input[type="text"],
+.login-field input[type="password"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 48px;
+  min-height: 48px;
+  max-height: 48px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  font-size: 16px;
+  line-height: 24px;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.login-field input::-webkit-credentials-auto-fill-button,
+.login-field input::-webkit-caps-lock-indicator {
+  margin: 0;
+}
+.login button { width: 100%; height: 48px; margin-top: 2px; font-size: 15px; }
+.login-help {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.login-ver {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.store-card {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+}
+.store-card h2 { font-size: 14px; line-height: 1.4; }
+.store-card ul { margin: 10px 0 12px; padding-left: 16px; color: #374151; font-size: 13px; }
+.forecast { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: #fafafa; border: 1px solid var(--line); font-size: 13px; }
+.forecast.ok { background: var(--ok-bg); border-color: #abefc6; }
+.forecast.bad { background: var(--warn-bg); border-color: #fedf89; }
+.forecast .status { margin-right: 6px; }
+.store-card.done { box-shadow: inset 3px 0 0 #12b76a; }
+.store-card.wait { box-shadow: inset 3px 0 0 #f79009; }
+.status {
+  display: inline-flex;
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.status.done { background: var(--ok-bg); color: var(--ok); }
+.status.wait { background: var(--warn-bg); color: var(--warn); }
+.status.miss { background: var(--accent-soft); color: var(--muted); }
+
+.bulletin-wrap { overflow: auto; padding: 8px; }
+.bulletin-official {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+}
+.bulletin-official .official-row {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.bulletin-official .official-row strong { font-size: 13px; white-space: nowrap; }
+.bulletin-official .official-field {
+  display: inline-flex; align-items: center; gap: 6px; margin: 0;
+  font-size: 12px; color: var(--muted); font-weight: 500; white-space: nowrap;
+}
+.bulletin-official select,
+.bulletin-official input[type="number"],
+.bulletin-official input[type="date"] {
+  height: 32px; min-height: 32px; padding: 0 8px;
+  border: 1px solid #d1d5db; border-radius: 8px; font: inherit; font-size: 13px;
+}
+.bulletin-official select { max-width: 220px; }
+.bulletin-official input[type="number"] { width: 96px; }
+.bulletin-official .official-row button { height: 32px; padding: 0 12px; }
+.bulletin-review {
+  margin: 0 0 14px; padding: 14px 16px;
+  background: linear-gradient(180deg, #fff 0%, #f8fafc 100%);
+  border-top: 3px solid var(--accent);
+}
+.bulletin-review-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 10px;
+}
+.bulletin-review-head strong { font-size: 15px; }
+.bulletin-review-head .muted { margin-left: 8px; font-size: 12px; }
+.bulletin-review-text {
+  margin: 0; padding: 0; white-space: pre-wrap; word-break: break-word;
+  font: inherit; line-height: 1.7; color: var(--ink);
+}
+.bulletin-shot { display: inline-block; min-width: 100%; background: #fff; padding: 16px 14px 18px; }
+.bulletin-shot-title {
+  font-size: 18px; font-weight: 800; letter-spacing: 1px;
+  margin: 0 0 4px; text-align: center; color: #111827;
+}
+.bulletin-shot-date {
+  font-size: 13px; color: #334155; margin: 0 0 14px; text-align: center;
+}
+.shot-preview { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+table.bulletin { border-collapse: collapse; min-width: 1120px; font-size: 14px; color: #111827; }
+table.bulletin th, table.bulletin td {
+  border: 1px solid #d1d5db;
+  padding: 8px 10px;
+  text-align: center;
+  white-space: nowrap;
+}
+table.bulletin td.name { text-align: left; font-weight: 700; color: #111827; padding-left: 10px; }
+table.bulletin thead th {
+  background: #f3f4f6; color: #111827;
+  font-weight: 800; font-size: 13px;
+}
+table.bulletin th.g-profile { background: #f3f4f6; color: #111827; }
+table.bulletin th.g-follow { background: #e5e7eb; color: #111827; }
+table.bulletin th.g-month { background: #dbeafe; color: #1e3a8a; }
+table.bulletin th.g-day { background: #e0e7ff; color: #312e81; }
+table.bulletin thead tr:nth-child(2) th {
+  font-weight: 700; font-size: 13px; color: #1f2937;
+  padding: 6px 8px;
+}
+table.bulletin thead tr:nth-child(2) th.g-profile { background: #f9fafb; }
+table.bulletin thead tr:nth-child(2) th.g-follow { background: #f3f4f6; }
+table.bulletin thead tr:nth-child(2) th.g-month { background: #eff6ff; color: #1e3a8a; }
+table.bulletin thead tr:nth-child(2) th.g-day { background: #eef2ff; color: #312e81; }
+table.bulletin td.flag-yes { color: #14532d; font-weight: 800; background: #dcfce7; font-size: 15px; }
+table.bulletin td.flag-no { color: #b91c1c; font-weight: 800; background: #fee2e2; font-size: 15px; }
+table.bulletin td.scale {
+  color: #111827 !important; font-variant-numeric: tabular-nums; font-weight: 800; font-size: 14px;
+}
+
+/* 分地市：表体不再插小计带，只把每个地市的第一行切一道线；汇总走表底 city-sub 行 */
+table.bulletin tr.city-start td,
+table.board-table tr.city-start td,
+table.insight-stores tr.city-start td,
+table.dev-table tr.city-start td { border-top: 2px solid #cbd5e1; }
+table.bulletin tfoot tr.city-sub td,
+table.board-table tfoot tr.city-sub td,
+table.dev-table tfoot tr.city-sub td {
+  background: #f8fafc; color: #334155; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+table.bulletin tfoot tr.city-sub td.name { text-align: left; padding-left: 10px; }
+table.bulletin .bisuan-official {
+  position: relative;
+  display: inline-block; margin-left: 4px; padding: 1px 5px 1px 7px;
+  font-size: 11px; font-weight: 700; border-radius: 4px; line-height: 16px;
+  border: 1px solid transparent;
+}
+/* 移 − 上报：
+   ok=一致(绿)
+   up=移>报，填报偏少(蓝系)
+   down=移<报，填报偏多(红系)
+   小/中/大差加深；大差左侧加彩条 */
+table.bulletin .bisuan-gap-ok {
+  background: #ecfdf5; color: #14532d; border-color: #a7f3d0;
+}
+/* 移数/上报数解析失败：琥珀色"异常"，不能混进正常分档 */
+table.bulletin .bisuan-gap-bad {
+  background: #fef3c7; color: #92400e; border-color: #fbbf24; font-weight: 800;
+}
+table.bulletin .bisuan-gap-soft-up {
+  background: #eff6ff; color: #1e3a8a; border-color: #bfdbfe;
+}
+table.bulletin .bisuan-gap-soft-down {
+  background: #fff1f2; color: #9f1239; border-color: #fecdd3;
+}
+table.bulletin .bisuan-gap-mid-up {
+  background: #dbeafe; color: #1e3a8a; border-color: #93c5fd;
+}
+table.bulletin .bisuan-gap-mid-down {
+  background: #ffe4e6; color: #9f1239; border-color: #fda4af;
+}
+table.bulletin .bisuan-gap-big-up {
+  background: #bfdbfe; color: #1e3a8a; border-color: #60a5fa;
+  font-weight: 800;
+}
+table.bulletin .bisuan-gap-big-up::before {
+  content: ""; position: absolute; left: 0; top: 1px; bottom: 1px; width: 3px;
+  border-radius: 2px 0 0 2px; background: #2563eb;
+}
+table.bulletin .bisuan-gap-big-down {
+  background: #fecdd3; color: #881337; border-color: #fb7185;
+  font-weight: 800;
+}
+table.bulletin .bisuan-gap-big-down::before {
+  content: ""; position: absolute; left: 0; top: 1px; bottom: 1px; width: 3px;
+  border-radius: 2px 0 0 2px; background: #e11d48;
+}
+table.bulletin td.bisuan-gap-big-up-cell,
+table.bulletin td.bisuan-gap-big-down-cell {
+  box-shadow: none; outline: none;
+}
+table.bulletin th .bisuan-asof-head,
+table.bulletin th .kpi-target-head {
+  display: block; margin-top: 2px;
+  font-size: 11px; font-weight: 700; letter-spacing: 0; line-height: 1.2;
+}
+table.bulletin th .bisuan-asof-head { color: #1d4ed8; }
+table.bulletin th .kpi-target-head { color: #0f766e; }
+table.bulletin tfoot td { font-weight: 800; font-size: 14px; }
+table.bulletin tr.total td {
+  background: #e5e7eb; color: #111827;
+  border-top: 2px solid #6b7280; font-size: 14px;
+}
+table.bulletin tr.total td.name { text-align: center; letter-spacing: 0; }
+table.bulletin td.total-num { font-variant-numeric: tabular-nums; font-weight: 800; color: #1e3a8a; font-size: 14px; }
+table.bulletin tr.total td.flag-yes { background: #bbf7d0; color: #14532d; }
+table.bulletin tr.total td.flag-no { background: #e5e7eb; color: #374151; }
+table.bulletin tr.wait td { background: #fff7ed; color: #7c2d12; }
+table.bulletin tr.wait td.name { color: #9a3412; }
+table.bulletin tr.wait td.scale { background: #fff7ed !important; color: #9a3412 !important; }
+table.bulletin tr.wait td.flag-yes,
+table.bulletin tr.wait td.flag-no { background: #ffedd5; }
+table.bulletin.sesame-week {
+  min-width: 0;
+  width: 100%;
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+table.bulletin.sesame-week th,
+table.bulletin.sesame-week td { padding: 7px 8px; }
+table.bulletin.sesame-week th.left,
+table.bulletin.sesame-week td.name { text-align: left; padding-left: 10px; }
+
+/* 芝麻周报/月报的分类统计（按地市 / 按区域经理），随截图一起出图 */
+.sesame-cats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.sesame-cat-title {
+  font-size: 12px; font-weight: 650; color: var(--muted);
+  letter-spacing: .05em; margin-bottom: 6px;
+}
+table.bulletin.sesame-cat-table { min-width: 0; width: 100%; font-size: 12px; }
+table.bulletin.sesame-cat-table th.left,
+table.bulletin.sesame-cat-table td.name { text-align: left; }
+.sesame-mode { display: inline-flex; margin: 0; }
+@media (max-width: 720px) {
+  .sesame-cats { grid-template-columns: 1fr; }
+}
+.miss-tag {
+  display: inline-block; margin-left: 5px; padding: 0 4px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0; line-height: 16px;
+  color: #b45309; background: #fef3c7; border-radius: 3px; vertical-align: middle;
+}
+
+.profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.store-profile { border-top: 1px solid var(--line); padding: 14px 0; }
+.store-profile .name { font-weight: 600; margin-bottom: 8px; }
+
+.settings { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; align-items: start; }
+.settings-nav {
+  position: sticky;
+  top: 72px;
+  display: grid;
+  gap: 14px;
+  padding: 8px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius);
+}
+.settings-nav-brand {
+  display: grid;
+  gap: 2px;
+  padding: 6px 10px 12px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+}
+.settings-nav-brand strong {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.settings-nav-brand .muted { font-size: 12px; }
+.settings-nav-group { display: grid; gap: 1px; }
+.settings-nav-label {
+  padding: 6px 10px 5px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.settings-nav a {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: #4b5563;
+  font-size: 13.5px;
+  font-weight: 500;
+  border: 0;
+}
+.settings-nav a svg { width: 16px; height: 16px; flex: 0 0 auto; color: var(--muted); transition: color .15s; }
+.settings-nav a:hover { background: var(--accent-soft); color: var(--ink); }
+.settings-nav a:hover svg { color: var(--ink); }
+.settings-nav a.active {
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+.settings-nav a.active svg { color: var(--ink); }
+.settings-main {
+  min-width: 0;
+  padding: 4px 2px 0;
+}
+.settings-page-head {
+  margin: 0 0 18px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+.settings-page-head h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.02em; }
+.settings-page-head p { margin: 0; max-width: 48em; color: var(--muted); }
+.settings-card { margin-bottom: 14px; }
+.settings-card-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  margin: -18px -18px 14px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  background: #fafbfc;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.settings-card-head h2 { margin: 0; font-size: 14.5px; }
+.settings-card-head p { margin: 0; }
+.settings-section {
+  margin: 18px 0 10px; padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px; font-weight: 650; color: var(--muted);
+  letter-spacing: 0.06em;
+}
+.settings-card form > h2 {
+  margin: 16px 0 8px; font-size: 15px; letter-spacing: -0.01em;
+}
+.settings-card form > h2:first-child { margin-top: 0; }
+.settings-card .toolbar { justify-content: flex-end; }
+.ph-groups { display: grid; gap: 6px; margin: 8px 0 4px; }
+.ph-group {
+  display: flex; align-items: baseline; gap: 10px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: #fafafa;
+}
+.ph-tag {
+  flex: 0 0 auto; min-width: 72px;
+  font-size: 11px; font-weight: 650; color: var(--muted); letter-spacing: 0.04em;
+}
+.ph-codes { display: inline; line-height: 2; }
+.ph-codes code {
+  display: inline-block; margin: 1px 2px; padding: 1px 6px;
+  background: #fff; border: 1px solid var(--line); border-radius: 6px;
+  font-size: 12px;
+}
+.settings-form { max-width: 480px; display: grid; gap: 14px; }
+.settings-form p { margin: 0; display: grid; gap: 6px; }
+.settings-form label { font-size: 13px; font-weight: 600; }
+.settings-field { display: grid; gap: 6px; }
+.settings-field + .settings-field { margin-top: 12px; }
+.settings-field > span { font-size: 13px; font-weight: 600; }
+/* 危险区：覆盖现库 / 删店这类不可逆操作，红边提示 */
+.settings-danger-zone { border-color: #fecaca; }
+.settings-danger-zone .settings-card-head {
+  border-bottom-color: #fecaca;
+  background: #fef2f2;
+}
+.settings-danger-zone h2 { color: var(--err); }
+button.danger-ghost {
+  background: #fff;
+  color: var(--err);
+  border: 1px solid #fecaca;
+}
+button.danger-ghost:hover { background: #fef2f2; }
+.settings-meta {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px; margin: 0;
+}
+.settings-meta dt { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.settings-meta dd { margin: 0; font-weight: 600; }
+.settings-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px; background: #f3f4f6; padding: 2px 6px; border-radius: 6px;
+}
+.settings-switch {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.settings-switch:last-of-type { border-bottom: 0; }
+.settings-switch span { display: grid; gap: 4px; min-width: 0; }
+.settings-switch strong { font-size: 14px; font-weight: 600; }
+.settings-switch input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 40px; height: 22px; margin-top: 2px; flex: 0 0 auto;
+  border: 0; border-radius: 999px;
+  background: #d1d5db;
+  position: relative;
+  cursor: pointer;
+  outline: none;
+  transition: background .18s;
+}
+.settings-switch input[type="checkbox"]::after {
+  content: "";
+  position: absolute; top: 2px; left: 2px;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .2);
+  transition: transform .18s;
+}
+.settings-switch input[type="checkbox"]:checked { background: var(--info); }
+.settings-switch input[type="checkbox"]:checked::after { transform: translateX(18px); }
+.settings-switch input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 3px var(--info-bg); }
+.role-chip {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; line-height: 18px;
+}
+.role-chip.admin { background: #111827; color: #fff; }
+.role-chip.fill { background: #eff8ff; color: #175cd3; }
+.role-chip.view { background: #ecfdf3; color: #067647; }
+.role-chip.city { background: #ffedd5; color: #b54708; }
+.adv-cards { display: grid; gap: 12px; }
+.adv-card { margin-bottom: 0; }
+.adv-card-head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+  margin-bottom: 8px;
+}
+.adv-card-head h2 { margin: 0; font-size: 18px; }
+.adv-card-head p { margin: 4px 0 0; }
+.adv-card-final { text-align: right; }
+.adv-card-final strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.adv-store-lines { margin: 0 0 12px; padding-left: 18px; color: var(--muted); font-size: 13px; }
+.adv-scores {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+}
+.adv-scores.one { grid-template-columns: minmax(0, 220px); }
+body.advisors-page .wrap { padding-bottom: calc(88px + var(--safe-bottom)); }
+body.advisors-page .sticky-save {
+  display: block;
+  position: fixed;
+  left: 0; right: 0; bottom: 0;
+  padding: 10px 12px calc(10px + var(--safe-bottom));
+  background: rgba(255,255,255,.94);
+  border-top: 1px solid var(--line);
+  z-index: 30;
+}
+body.advisors-page .sticky-save button { width: 100%; height: 46px; font-size: 16px; }
+.adv-score {
+  display: grid; gap: 6px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: #fafafa;
+}
+.adv-score.is-mine { background: #fff; border-color: #111827; }
+.adv-score span { font-size: 12px; color: var(--muted); }
+.adv-score strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+.adv-score input { height: 40px; font-size: 18px; text-align: center; }
+.adv-admin {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px;
+}
+.adv-admin .span-2 { grid-column: 1 / -1; }
+.adv-admin p { margin: 0; }
+@media (max-width: 800px) {
+  .adv-scores, .adv-admin { grid-template-columns: 1fr; }
+  .adv-admin .span-2 { grid-column: auto; }
+}
+.settings-main .narrow { max-width: 360px; }
+.rules-form { max-width: 620px; }
+.rules-form h2 { margin-top: 18px; }
+.table-wrap { overflow: auto; }
+table.settings-table td.left { text-align: left; }
+table.settings-table input[type="text"],
+table.settings-table input:not([type]),
+table.settings-table input[type="search"] { min-width: 110px; }
+table.settings-table input[type="checkbox"] { width: auto; }
+table.people-table th, table.people-table td { text-align: left; vertical-align: middle; }
+table.people-table td code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  background: #f3f4f6;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+table.people-table tr.off td { color: var(--muted); }
+.inline-reset, .inline-store { display: flex; gap: 6px; align-items: center; margin: 0; }
+.inline-reset input { width: 88px; min-width: 88px; height: 34px; padding: 6px 8px; }
+.inline-reset button, .people-table button { height: 34px; padding: 0 10px; }
+.inline-store select { min-width: 120px; height: 34px; padding: 4px 8px; }
+.people-store-form { display: block; }
+.store-bind { min-width: 200px; }
+.store-bind summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 36px; padding: 5px 10px;
+  background: var(--paper); border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
+  cursor: pointer; list-style: none; font-size: 13px;
+}
+.store-bind summary::-webkit-details-marker { display: none; }
+.store-bind summary::after {
+  content: ""; flex: 0 0 auto;
+  width: 7px; height: 7px; margin-right: 3px;
+  border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted);
+  transform: rotate(45deg); transition: transform 0.15s;
+}
+.store-bind[open] summary::after { transform: rotate(225deg); }
+.store-bind-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.store-bind-count {
+  flex: 0 0 auto; padding: 1px 7px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--muted); font-size: 11px; font-weight: 600;
+}
+.store-bind-panel {
+  margin-top: 6px; padding: 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: #fafafa;
+}
+.store-bind-q {
+  width: 100%; height: 32px; margin-bottom: 6px; padding: 4px 10px; font-size: 13px;
+}
+.store-bind-list {
+  display: grid; grid-template-columns: 1fr; gap: 2px;
+  max-height: 200px; overflow: auto;
+}
+.store-bind-opt {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-radius: 6px; font-size: 13px; cursor: pointer;
+}
+.store-bind-opt:hover { background: #eef2f6; }
+.store-bind-opt input[type="checkbox"] { width: 15px; height: 15px; margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
+.store-bind-opt.is-off { color: var(--muted); }
+.store-bind-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
+#addUserForm .store-bind { min-width: 0; }
+#addUserForm .store-bind-list { grid-template-columns: 1fr 1fr; max-height: 240px; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+.people-card { padding-top: 16px; }
+.people-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.people-search { margin: 0; flex: 0 1 300px; min-width: 200px; }
+.people-search input { height: 36px; }
+#peopleRole { flex: 0 0 auto; width: auto; min-width: 150px; max-width: 150px; height: 36px; font-size: 13.5px; }
+.people-toolbar .muted { margin-left: auto; white-space: nowrap; }
+.people-toolbar .muted { white-space: nowrap; }
+.people-add-toggle {
+  margin-left: auto;
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+.people-add-toggle:hover { background: var(--accent-soft); }
+.people-add-toggle.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+.people-add-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #fafbfc;
+  padding: 14px 16px 4px;
+  margin: 0 0 14px;
+}
+
+.people-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.people-item {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  transition: border-color .15s;
+}
+.people-item:hover { border-color: var(--line-strong); }
+.people-item.off { opacity: .6; background: #fafafa; }
+.people-item:has(.people-edit:not([hidden])) { border-color: var(--line-strong); }
+.people-row-main {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.2fr) auto minmax(160px, 1.6fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+}
+.people-identity { display: grid; gap: 2px; min-width: 0; }
+.people-identity strong { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.people-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.people-sub code { font-size: 12px; color: var(--muted); }
+.people-meta { display: flex; align-items: center; }
+.people-scope {
+  font-size: 12.5px; color: var(--muted); min-width: 0;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.people-scope b { color: var(--ink); font-weight: 600; }
+.people-scope-text {
+  display: inline-block; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.people-scope .store-bind-count { flex: 0 0 auto; }
+.people-side { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.people-state { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.people-state.on { color: var(--ok); }
+.people-state.off { color: var(--warn); }
+.people-edit-toggle { height: 32px; padding: 0 12px; font-size: 12.5px; }
+.people-edit[hidden] { display: none; }
+.people-edit {
+  border-top: 1px dashed var(--line);
+  padding: 12px 14px 14px;
+  background: #fafbfc;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
+.people-edit-form label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 8px; color: var(--muted); }
+.people-edit-row { display: flex; gap: 8px; align-items: center; max-width: 480px; }
+.people-edit-row input, .people-edit-row select { flex: 1; }
+.people-edit .store-bind { max-width: 520px; }
+
+.people-menu { position: relative; }
+.people-menu summary {
+  list-style: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px;
+  border: 1px solid var(--line-strong); border-radius: 8px;
+  background: #fff; color: var(--muted);
+  cursor: pointer; font-weight: 700; letter-spacing: .08em;
+  user-select: none;
+}
+.people-menu summary::-webkit-details-marker { display: none; }
+.people-menu summary:hover { background: var(--accent-soft); color: var(--ink); }
+.people-menu-panel {
+  position: absolute; right: 0; top: calc(100% + 6px);
+  z-index: 30;
+  min-width: 150px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgba(16, 24, 40, .12);
+  padding: 5px;
+  display: grid;
+}
+.people-menu-panel form { margin: 0; }
+.people-menu-panel button {
+  width: 100%; justify-content: flex-start;
+  background: none; color: var(--ink);
+  padding: 8px 10px; border-radius: 6px; font-weight: 500;
+}
+.people-menu-panel button:hover { background: var(--accent-soft); }
+.people-menu[open] summary { background: var(--accent-soft); color: var(--ink); }
+
+@media (max-width: 720px) {
+  .people-row-main {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "identity side"
+      "meta meta"
+      "scope scope";
+    gap: 8px 10px;
+    padding: 12px;
+  }
+  .people-identity { grid-area: identity; }
+  .people-meta { grid-area: meta; }
+  .people-scope { grid-area: scope; }
+  .people-side { grid-area: side; }
+  .people-menu-panel { position: fixed; top: auto; right: 10px; }
+}
+.area-scope { width: 140px; min-width: 120px; height: 34px; }
+.people-identity { display: grid; gap: 4px; }
+.people-identity strong { font-size: 14px; }
+.people-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.add-user { display: grid; gap: 4px; }
+.add-user p { margin: 0; }
+.add-user-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.add-user-action { display: flex; align-items: end; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px;
+  padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+details.extra summary { cursor: pointer; font-weight: 600; }
+
+.stores-desk {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.store-list {
+  display: flex; flex-direction: column;
+  padding: 0; margin-bottom: 0;
+  max-height: calc(100vh - 180px);
+  overflow: hidden;
+}
+.store-list-sticky {
+  flex: 0 0 auto;
+  padding: 12px 10px 8px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.store-list-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 10px 12px;
+  -webkit-overflow-scrolling: touch;
+}
+.store-list-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 8px;
+}
+.store-list-head h1, .store-list-head h2 { margin: 0; font-size: 16px; }
+.store-list-tools {
+  display: flex; flex-direction: column; gap: 8px;
+  margin: 0 0 8px;
+}
+.store-list-tools .sp-groupby { align-self: flex-start; }
+.store-search { display: block; margin: 0; }
+.store-search input {
+  height: 34px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.store-empty { margin: 12px 6px 4px; }
+.store-group { display: grid; gap: 2px; margin-bottom: 6px; }
+.store-group:last-child { margin-bottom: 0; }
+/* display:grid 会盖掉 [hidden] 的 display:none，筛完数字动、名单不动 */
+.store-group[hidden],
+.store-list-item[hidden],
+.store-empty[hidden] {
+  display: none !important;
+}
+.store-list-city {
+  position: sticky; top: 0; z-index: 1;
+  margin: 0;
+  padding: 8px 6px 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  background: #fff;
+}
+.store-list-item {
+  display: grid;
+  gap: 1px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: var(--ink);
+}
+.store-list-item:hover { background: var(--accent-soft); }
+.store-list-item.active {
+  background: var(--ink);
+  color: #fff;
+}
+.store-list-item.active .muted { color: rgba(255,255,255,.72); }
+.store-list-name { font-size: 13px; font-weight: 650; display: inline-flex; align-items: center; gap: 6px; }
+.store-list-advisor {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px;
+  border-radius: 4px;
+  background: var(--info-bg); color: var(--info);
+  font-size: 10px; font-weight: 700;
+}
+.store-list-people { font-size: 12px; }
+.store-list-item.add {
+  margin: 0;
+  color: var(--muted);
+  border: 1px dashed var(--line-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+.store-list-item.add.active {
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-style: solid;
+}
+.store-editor { margin-bottom: 0; padding: 20px 20px 18px; }
+.store-editor-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.store-editor-head h1, .store-editor-head h2 { margin-bottom: 4px; }
+.store-editor-head p { margin: 0; }
+.store-editor-hint { margin: 10px 0 16px; }
+.store-editor-meta {
+  display: flex; flex-wrap: wrap; gap: 8px;
+  margin: 10px 0 4px;
+}
+.store-editor-meta span {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--muted);
+  font-size: 12px; font-weight: 600;
+}
+.store-editor-form { max-width: 640px; }
+.org-people { margin-top: 22px; padding-top: 8px; border-top: 1px solid var(--line); }
+.org-people-list { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
+.org-person {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: #fafafa;
+}
+.org-person.off { opacity: .65; }
+.org-person-main { display: grid; gap: 3px; min-width: 0; }
+.org-person-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.org-add-user { margin-top: 8px; }
+.org-extra { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
+.store-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.store-editor-grid p { margin: 0; display: grid; gap: 6px; }
+.store-editor-grid label { font-size: 12.5px; font-weight: 600; }
+.store-editor-grid .span-2 { grid-column: 1 / -1; }
+.store-section { padding: 14px 0 2px; border-top: 1px solid var(--line); }
+.store-section:first-of-type { border-top: 0; padding-top: 2px; }
+.store-section-head { margin-bottom: 10px; }
+.store-section-head h3 {
+  margin: 0 0 2px;
+  font-size: 13px; font-weight: 650; letter-spacing: 0;
+}
+.store-section-head p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.store-list-item.is-off { opacity: .55; }
+.store-danger-zone { margin-top: 14px; }
+.store-danger-zone .settings-card-head {
+  margin: -18px -18px 12px;
+  border-bottom: 1px solid #fecaca;
+  background: #fef2f2;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.store-danger-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.store-editor-form > .toolbar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  justify-content: flex-end;
+  margin: 14px -18px -16px;
+  padding: 12px 18px;
+  background: rgba(255, 255, 255, .95);
+  backdrop-filter: blur(4px);
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.rules-grid p {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #fff;
+}
+.rules-grid label {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-bottom: 6px;
+}
+.rules-grid .span-2 { grid-column: 1 / -1; }
+.backup-page { display: grid; gap: 14px; }
+.backup-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 0;
+}
+.backup-hero h1 { margin-bottom: 6px; }
+.backup-hero p { margin: 0; max-width: 46em; }
+.backup-hero form { margin: 0; }
+.backup-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 280px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.backup-upload, .backup-list { margin: 0; }
+.backup-upload h2, .backup-list h2 { margin-bottom: 6px; }
+.backup-list-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.backup-items { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.backup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafafa;
+}
+.backup-item-main { display: grid; gap: 2px; min-width: 0; }
+.backup-item-main .muted { overflow-wrap: anywhere; }
+.backup-item-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.backup-item-actions form { margin: 0; }
+.backup-item-actions .btn,
+.backup-item-actions button { height: 34px; padding: 0 12px; }
+@media (max-width: 800px) {
+  .backup-hero { flex-direction: column; }
+  .backup-grid { grid-template-columns: 1fr; }
+  .backup-item { flex-direction: column; align-items: stretch; }
+}
+
+@media (max-width: 800px) {
+  .settings,
+  body.settings-body .settings { grid-template-columns: 1fr; gap: 12px; }
+  body.settings-body .wrap { padding: 12px 10px calc(88px + var(--safe-bottom)); }
+  .settings-nav {
+    position: static;
+    display: flex;
+    gap: 12px;
+    overflow: auto;
+    padding: 12px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .settings-nav-brand {
+    min-width: max-content;
+    border-bottom: 0;
+    border-right: 1px solid var(--line);
+    margin: 0 4px 0 0;
+    padding: 2px 12px 2px 2px;
+    align-content: center;
+  }
+  .settings-nav-group { min-width: max-content; }
+  .settings-nav-label { padding: 0 8px 4px; }
+  .settings-nav a { white-space: nowrap; }
+  .settings-main { padding: 0; }
+  .settings-meta { grid-template-columns: 1fr; }
+  .add-user { grid-template-columns: 1fr; }
+  .add-user-grid { grid-template-columns: 1fr; }
+  .add-user-action { grid-column: 1 / -1; }
+  .people-toolbar { align-items: stretch; }
+  .people-filter { width: 100%; }
+  .store-bind { min-width: 0; }
+  #addUserForm .store-bind-list { grid-template-columns: 1fr; }
+  .stores-desk { grid-template-columns: 1fr; }
+  .store-list {
+    display: flex;
+    flex-direction: column;
+    max-height: min(70vh, 520px);
+  }
+  .store-list-body {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    align-content: start;
+  }
+  .store-list-body .store-group { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .store-list-body .store-list-city,
+  .store-list-body .store-empty { grid-column: 1 / -1; }
+  .org-person { flex-direction: column; align-items: stretch; }
+  .org-person-actions { justify-content: flex-start; }
+  table.people-table thead { display: none; }
+  table.people-table, table.people-table tbody, table.people-table tr, table.people-table td { display: block; width: 100%; }
+  table.people-table tr { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  table.people-table td { border: 0; padding: 4px 0; text-align: left !important; }
+  table.people-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .store-editor-grid { grid-template-columns: 1fr; }
+  .store-editor-grid .span-2 { grid-column: auto; }
+}
+
+@media (max-width: 800px) {
+  .grid-2 { grid-template-columns: 1fr; }
+  .top { flex-wrap: wrap; padding: 8px 10px; gap: 8px; min-height: 48px; }
+  .who { display: none; }
+  .nav { overflow-x: auto; flex-wrap: nowrap; gap: 2px; }
+  .nav a, .nav .logout-form button { padding: 6px 8px; white-space: nowrap; }
+  .nav .full { display: none; }
+  .nav .short { display: inline; }
+  .profile-grid { grid-template-columns: 1fr; }
+  .wrap { padding: 12px 10px calc(88px + var(--safe-bottom)); }
+  h1 { font-size: 18px; }
+  .today-page textarea { min-height: 140px; }
+  .desktop-save { display: none; }
+  .sticky-save {
+    display: block;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 10px 12px calc(10px + var(--safe-bottom));
+    background: rgba(255,255,255,.94);
+    border-top: 1px solid var(--line);
+    backdrop-filter: blur(10px);
+    z-index: 30;
+  }
+  .sticky-save button { width: 100%; height: 46px; font-size: 16px; }
+  input[type="text"], input[type="password"], input[type="number"], input[type="date"], select {
+    font-size: 16px;
+  }
+}
+
+/* 报表页：删除该日的小按钮 */
+.del-day {
+  min-width: 28px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--err);
+  background: var(--err-bg);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.del-day:hover { background: #fee4e2; border-color: var(--err); }
+
+/* ===== 报表页 ===== */
+.report-page { display: grid; gap: 16px; }
+.report-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+.report-head h1 { margin-bottom: 4px; }
+.report-head p { margin: 0; }
+.report-kpis { margin: 0; }
+.report-kpis .kpi { background: #fff; }
+.report-kpis .kpi-num { font-size: 20px; font-weight: 800; margin: 2px 0; letter-spacing: -0.02em; }
+.report-kpis .kpi-ok .kpi-num { color: var(--ok); }
+.progress.thin { height: 4px; border-radius: 999px; margin-top: 6px; }
+.progress.thin span { background: var(--info); }
+.report-month-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.report-section { margin: 0; }
+.report-section h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+.report-note { margin: 0; }
+
+/* 指标明细表 */
+.report-hint { margin: 0 0 10px; }
+table.report-grid { font-size: 12.5px; }
+table.report-month { width: 100%; max-width: none; }
+table.report-month th, table.report-month td { text-align: left; }
+table.report-grid th { background: #f8fafc; color: #475569; font-weight: 650; padding: 6px 5px; font-size: 11.5px; }
+table.report-grid td { padding: 5px 6px; }
+table.report-grid td.day-zero { color: #cbd5e1; }
+table.report-grid td.day-val { font-variant-numeric: tabular-nums; }
+.cell-edit { margin: 0; }
+.cell-edit input[type="number"] {
+  width: 52px; height: 28px; padding: 0 4px; text-align: center;
+  border: 1px solid transparent; background: transparent;
+  font-variant-numeric: tabular-nums; font-weight: 650;
+}
+.cell-edit input[type="number"]:hover,
+.cell-edit input[type="number"]:focus {
+  border-color: #93c5fd; background: #eff6ff; outline: none;
+}
+table.report-grid tr.group-row td {
+  background: #eef2ff; color: #4338ca; font-weight: 700; font-size: 12px;
+  padding: 5px 8px; letter-spacing: .5px;
+}
+table.report-grid tr.row-kpi td { background: #f8faff; }
+table.report-grid tr.row-kpi td:first-child { color: #1e3a8a; font-weight: 650; }
+.kpi-dot { color: #f59e0b; font-size: 11px; margin-left: 3px; }
+
+/* 多店对比 */
+.compare-card { margin-top: 14px; }
+.compare-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.compare-head h2 { margin: 0; }
+table.compare-grid { font-size: 12.5px; }
+table.compare-grid th, table.compare-grid td { text-align: left; vertical-align: top; }
+table.compare-grid th { background: #f1f5f9; color: #475569; padding: 6px 8px; font-size: 11.5px; }
+table.compare-grid td { padding: 8px; border-bottom: 1px solid #f1f5f9; }
+table.compare-grid tr:hover td { background: #f8fafc; }
+table.compare-grid td.best { color: #1e3a8a; font-weight: 700; }
+
+.report-view-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.report-table-card { overflow: hidden; }
+.report-table-scroll { overflow: auto; -webkit-overflow-scrolling: touch; }
+
+@media (max-width: 800px) {
+  .report-page { gap: 10px; }
+  .report-head { flex-direction: column; align-items: stretch; gap: 10px; }
+  .report-title h1 { margin-bottom: 2px; font-size: 18px; }
+  .report-fullname { font-size: 12px; line-height: 1.4; }
+  .report-page .page-filters { gap: 8px; }
+  .report-page .filter { min-width: 0; flex: 1 1 calc(50% - 8px); }
+  .report-view-row {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    flex: 1 1 100%;
+  }
+  .report-page .seg { flex: 1; justify-content: stretch; }
+  .report-page .seg a { flex: 1; justify-content: center; }
+  .report-view-row > .btn { flex: 0 0 auto; }
+  .report-kpis { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .report-kpis .kpi:first-child { grid-column: 1 / -1; }
+  .report-kpis .kpi { padding: 8px 10px; }
+  .report-kpis .kpi-num { font-size: 17px; }
+  .report-month-grid { grid-template-columns: 1fr; gap: 8px; }
+  .report-section { padding: 12px; }
+  .report-section h2 { margin-bottom: 8px; }
+  table.report-month th, table.report-month td { padding: 8px 6px; }
+  table.report-month td:nth-child(2),
+  table.report-month td:nth-child(3),
+  table.report-month th:nth-child(2),
+  table.report-month th:nth-child(3) { text-align: right; width: 64px; }
+  .report-table-card { padding: 0 0 10px; margin: 0; }
+  .report-table-card .report-note { margin: 8px 12px 0; }
+  table.report-grid { font-size: 12px; }
+  table.report-grid th,
+  table.report-grid td { padding: 8px 6px; }
+  table.report-grid th:first-child,
+  table.report-grid td.left {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    min-width: 88px;
+    max-width: 108px;
+    background: #fff;
+    box-shadow: 1px 0 0 var(--line);
+  }
+  table.report-grid thead th:first-child { z-index: 3; background: #f8fafc; }
+  table.report-grid tr.group-row td { position: sticky; left: 0; z-index: 2; }
+  table.report-grid tr.row-kpi td.left { background: #f8faff; }
+  table.report-grid .day-head,
+  table.report-grid .day-val,
+  table.report-grid .day-zero { min-width: 36px; text-align: center; }
+  .cell-edit input[type="number"] { width: 40px; height: 32px; font-size: 16px; }
+}
+
+/* ===== 看板 ===== */
+.board-page { display: grid; gap: 16px; }
+.board-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+.board-head h1 { margin-bottom: 4px; }
+.board-head p { margin: 0; }
+.page-filters {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.filter { min-width: 160px; margin: 0; }
+.filter span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+.filter select,
+.filter input[type="date"],
+.filter input[type="month"],
+.filter input[type="search"],
+.filter input[type="text"] {
+  height: 38px;
+}
+/* ===== 门店 SelectPanel（GitHub Primer 风格） ===== */
+.filter .store-pick { min-width: 168px; max-width: 240px; }
+.store-pick { position: relative; min-width: 148px; }
+.sp-trigger {
+  width: 100%; height: 38px; padding: 0 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: #fff; border: 1px solid var(--line); border-radius: 10px;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--ink); cursor: pointer;
+}
+.sp-trigger:hover { background: #fafafa; }
+.store-pick.is-open .sp-trigger,
+.sp-trigger:focus-visible {
+  border-color: var(--ink);
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(17, 24, 39, 0.08);
+}
+.sp-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.sp-caret {
+  width: 0; height: 0; flex: 0 0 auto;
+  border-left: 4px solid transparent; border-right: 4px solid transparent;
+  border-top: 5px solid var(--muted);
+}
+.sp-panel[hidden] { display: none !important; }
+.sp-panel {
+  position: fixed; z-index: 1000;
+  display: flex; flex-direction: column;
+  max-height: 420px;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(16, 24, 40, 0.18);
+}
+.sp-toolbar {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+.sp-filter {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fafafa;
+  box-sizing: border-box;
+}
+.sp-groupby {
+  flex: 0 0 auto;
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f3f4f6;
+}
+.sp-gb {
+  height: 26px; padding: 0 9px;
+  border: 0; border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit; font-size: 12px; font-weight: 650;
+  cursor: pointer;
+}
+.sp-gb.is-on {
+  background: #fff;
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
+}
+.sp-search-icon {
+  flex: 0 0 auto;
+  width: 14px; text-align: center;
+  color: var(--muted); font-size: 12px; line-height: 1;
+  opacity: .75;
+}
+/* 盖掉全局 input 的大 padding / 边框 / 聚焦光晕 */
+.sp-panel .sp-q,
+.sp-q {
+  flex: 1 1 auto;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  height: 22px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font: inherit;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  line-height: 22px !important;
+  color: var(--ink);
+  box-shadow: none !important;
+  outline: none !important;
+  transition: none !important;
+}
+.sp-panel .sp-q:focus,
+.sp-q:focus {
+  border: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+.sp-q::placeholder { color: #9ca3af; font-size: 13px; }
+.sp-list {
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 4px 6px 6px;
+  -webkit-overflow-scrolling: touch;
+}
+.sp-group { margin-bottom: 4px; }
+.sp-group:last-child { margin-bottom: 0; }
+.sp-city {
+  position: sticky; top: 0; z-index: 1;
+  padding: 8px 10px 4px;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+  color: var(--muted); background: #fff;
+}
+.sp-opt {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; text-align: left;
+  padding: 8px 10px; border: 0; background: transparent;
+  border-radius: 8px; font: inherit; font-size: 13px; color: var(--ink); cursor: pointer;
+}
+.sp-opt:hover,
+.sp-opt.is-active { background: var(--accent-soft); }
+.sp-opt.is-selected { font-weight: 650; }
+.sp-opt.is-selected .sp-check::before { content: "✓"; }
+.sp-check {
+  flex: 0 0 16px; width: 16px; height: 16px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--ink); font-size: 12px; font-weight: 700;
+}
+.sp-main {
+  min-width: 0; flex: 1;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+}
+.sp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-meta { flex: 0 0 auto; font-size: 12px; color: var(--muted); }
+.sp-opt-all { margin-bottom: 2px; }
+.sp-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+.inline-store .store-pick { min-width: 140px; max-width: 200px; }
+body.sp-open { overflow: hidden; }
+@media (max-width: 800px) {
+  .filter .store-pick { min-width: 0; max-width: none; width: 100%; flex: 1 1 100%; }
+  .inline-store .store-pick { max-width: none; width: 100%; }
+}
+.page-filters > button,
+.page-filters > .btn {
+  height: 38px;
+  padding: 0 14px;
+  margin: 0;
+}
+.page-filters > .chip {
+  height: 38px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+}
+.seg {
+  display: inline-flex;
+  align-items: stretch;
+  height: 38px;
+  padding: 3px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+.seg a {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.seg a.active { background: var(--ink); color: #fff; }
+.board-kpis { margin: 0; }
+.board-kpis .kpi { background: #fff; }
+.board-missing { margin: 0; }
+.board-missing-head, .board-rank-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.board-missing-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.insight-lag-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.insight-lag-list li {
+  display: grid;
+  gap: 2px;
+}
+.insight-lag-list a.store-name { font-weight: 650; }
+.chase-text {
+  display: block;
+  width: 100%;
+  min-height: 88px;
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.chase-text.is-reveal {
+  outline: 2px solid var(--warn);
+  background: var(--warn-bg);
+}
+.board-missing-head h2, .board-rank-head h2 { margin: 0; }
+.board-missing-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.miss-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid #fedf89;
+}
+.miss-chip:hover { background: #ffefc7; color: #93370d; }
+.adv-month-inbox summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.adv-month-inbox summary::-webkit-details-marker { display: none; }
+.adv-sum-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid #fedf89;
+  font-size: 13px;
+  font-weight: 600;
+}
+.adv-month-inbox:not([open]) .adv-sum-btn::before { content: '▸ '; }
+.adv-month-inbox[open] .adv-sum-btn::before { content: '▾ '; }
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.pager-btns { display: flex; gap: 8px; }
+.pager .btn.ghost { text-decoration: none; text-align: center; }
+.pager .btn.ghost.disabled { opacity: .45; pointer-events: none; }
+.deal-records-link { display: flex; justify-content: flex-end; }
+.deal-records-link .btn { text-decoration: none; }
+/* records 页与今天一样是 block 流: 让 .kpi-row 的 16px 下边距生效 */
+.records-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.records-toolbar .btn { text-decoration: none; font-size: 13px; padding: 6px 12px; }
+/* 兑付页工具条：勾选汇总 + 批量按钮 */
+.records-toolbar.pay-bar { flex-wrap: wrap; row-gap: 8px; }
+.pay-pick, .pay-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pay-bar button { padding: 6px 12px; font-size: 13px; }
+.pay-bar button:disabled { opacity: .45; cursor: not-allowed; }
+#pickSum { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#pickSum.is-on { background: var(--ok-bg, #dcfce7); color: var(--ok, #14532d); font-weight: 700; }
+#pickAllHead { width: 16px; height: 16px; }
+td.right form { display: inline; }
+@media (max-width: 800px) {
+  .deal-records-kpis { grid-template-columns: 1fr 1fr; width: 100%; }
+  .deal-records-card .wrap { padding-bottom: calc(76px + var(--safe-bottom)); }
+}
+.board-rank { margin: 0; overflow: hidden; }
+table.board-table { font-size: 13px; }
+table.board-table th,
+table.board-table td { text-align: left; vertical-align: middle; }
+.rank-col { width: 36px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.store-cell .store-name { font-weight: 650; color: inherit; text-decoration: none; }
+.store-cell a.store-name:hover { color: var(--link, #2563eb); text-decoration: underline; }
+.store-links { display: flex; gap: 8px; margin-top: 3px; }
+.store-links a { font-size: 12px; color: var(--muted); }
+.store-links a:hover { color: var(--ink); }
+.kpi-cell .kpi-val { font-weight: 700; font-variant-numeric: tabular-nums; }
+.kpi-cell.best .kpi-val { color: #1e3a8a; }
+.kpi-cell.lag .kpi-val { color: var(--err); }
+.forecast-cell .status { margin-bottom: 2px; }
+.tiny { font-size: 11px; margin-top: 2px; }
+.board-note { margin: 10px 0 0; }
+
+@media (max-width: 800px) {
+  .board-head { flex-direction: column; align-items: stretch; }
+}
+
+/* ===== 成交播报 ===== */
+.deal-page { display: grid; gap: 16px; }
+.deal-page .deal-head-kpis { margin: 0; }
+.deal-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+.deal-title h1 { margin-bottom: 4px; }
+.deal-title p { margin: 0; }
+.deal-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  gap: 12px;
+  align-items: start;
+}
+.deal-form { margin: 0; }
+.deal-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.deal-grid p { margin: 0; }
+.deal-grid .span-2 { grid-column: 1 / -1; }
+.deal-grid textarea { min-height: 96px; font-family: inherit; }
+.deal-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  grid-column: 1 / -1;
+}
+.deal-flags .check { margin: 0; }
+.deal-page #dealShot { margin: 0; }
+.deal-page #dealText { min-height: 180px; }
+.deal-log { margin: 0; }
+.deal-log-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafafa;
+}
+.deal-log-item > a { min-width: 0; }
+.deal-del { margin: 0; }
+.deal-del button {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.deal-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.deal-log-top strong { min-width: 0; overflow-wrap: anywhere; }
+.deal-page .table-wrap { max-width: 100%; }
+@media (max-width: 800px) {
+  html, body.deal-page-body { overflow-x: hidden; }
+  body.deal-page-body .wrap {
+    padding-left: 10px;
+    padding-right: 10px;
+    padding-bottom: calc(76px + var(--safe-bottom));
+    overflow-x: hidden;
+  }
+  .deal-page, .deal-main, .deal-form, .deal-log, .deal-page #dealShot { min-width: 0; max-width: 100%; }
+  .deal-page { gap: 8px; }
+  .deal-head { flex-wrap: wrap; align-items: center; gap: 8px; }
+  .deal-title { flex: 1; min-width: 0; }
+  .deal-title h1 { font-size: 16px; margin: 0; }
+  .deal-title p { font-size: 12px; overflow-wrap: anywhere; }
+  .deal-page .page-filters { width: 100%; }
+  .deal-page .filter { min-width: 0; flex: 1; }
+  .deal-main { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .deal-form { padding: 10px 10px 8px; }
+  .deal-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .deal-grid label { margin-bottom: 4px; }
+  .deal-grid input, .deal-grid textarea { padding: 8px 10px; max-width: 100%; }
+  .deal-flags { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 8px; }
+  .deal-flags .check { font-size: 12px; white-space: normal; }
+  .deal-grid textarea { min-height: 64px; }
+  .deal-page #dealShot.empty { display: none; }
+  .deal-page #dealShot { padding: 10px; }
+  .deal-page #dealText { min-height: 88px; }
+  .deal-page .copy-btn { min-width: 0; width: 100%; }
+  .deal-records-link { justify-content: center; }
+  .deal-records-link .btn { width: 100%; }
+}
+
+/* 审计类型标签 */
+.tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; line-height: 1.4; white-space: nowrap; }
+.tag-daily { background: var(--tint, #eef3fb); color: var(--link, #2563eb); }
+.tag-deal { background: #eafaf1; color: var(--ok, #16a34a); }
+
+/* 垫资：跟成交记录同一套页头/KPI/卡片；手机用卡片不用宽表 */
+.advance-form .deal-grid p { min-width: 0; }
+.advance-form .deal-grid input { min-width: 0; max-width: 100%; }
+.advance-cards { display: none; }
+@media (max-width: 800px) {
+  .advance-form .deal-grid { grid-template-columns: minmax(0, 1fr); }
+  .advance-desk { display: none; }
+  .advance-cards { display: grid; gap: 10px; }
+  .advance-card {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px;
+    background: #fafafa;
+    min-width: 0;
+  }
+  .advance-card-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .advance-card-sum { text-align: right; }
+  .advance-card-sum .kpi-num { font-size: 18px; }
+  .advance-card-money {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .advance-card-note { margin: 8px 0 0; overflow-wrap: anywhere; }
+  .advance-card-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    align-items: center;
+  }
+  .advance-card-actions form { margin: 0; }
+}
+
+/* 结算底稿预览 */
+.pos { color: var(--ok, #16a34a); font-weight: 700; }
+.neg { color: var(--err, #dc2626); font-weight: 700; }
+table.board-table td.fill { background: #fff3cd; color: #7c5e10; }
+
+/* 填报偏差榜 */
+.dev-nav { display: flex; gap: .5rem; }
+.dev-summary {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.dev-stat {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 12px 14px 10px;
+}
+.dev-stat-label { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.dev-stat .kpi-num { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.dev-stat .dev-unit { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 3px; }
+.dev-stat.warn .kpi-num { color: var(--warn); }
+.dev-stat.err  .kpi-num { color: var(--err); }
+.dev-stat.ok   .kpi-num { color: var(--ok); }
+
+.dev-card { padding: 6px 8px 10px; }
+.dev-card table.data th, .dev-card table.data td { padding: 10px 10px; }
+.dev-table th.rank, .dev-table td.rank { width: 2em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.dev-table td.store { text-align: left; white-space: nowrap; }
+.dev-table td.store strong { display: block; font-weight: 600; }
+.dev-table td.store .sub { display: block; font-size: 11px; color: var(--muted); }
+.dev-table td.num { font-variant-numeric: tabular-nums; }
+
+.dev-badge {
+  display: inline-block;
+  min-width: 54px;
+  text-align: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.dev-badge.under { background: var(--warn-bg); color: var(--warn); }
+.dev-badge.over  { background: var(--err-bg); color: var(--err); }
+.dev-badge.even  { background: var(--ok-bg); color: var(--ok); }
+
+.dev-bar-col { width: 28%; min-width: 110px; }
+.dev-bar-track {
+  display: block;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.dev-bar { display: block; height: 100%; border-radius: 999px; }
+.dev-bar.under { background: var(--warn); }
+.dev-bar.over  { background: var(--err); }
+
+@media (max-width: 720px) {
+  .dev-summary { grid-template-columns: repeat(2, 1fr); }
+  .dev-bar-col { min-width: 72px; }
+}
+
+/* 串码待办：客户类型标记（异地异网待激活）/ 手动激活日起算 */
+details.mark-form { margin-top: 6px; }
+details.mark-form > summary { font-size: 12px; color: var(--info); cursor: pointer; }
+details.mark-form form { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0; }
+details.mark-form form button { font-size: 12px; padding: 4px 8px; }
+details.mark-form input[type="date"] { font-size: 12px; padding: 2px 4px; }
+h3.pending-head {
+  margin: 14px 0 6px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line-strong);
+  font-size: 13px;
+  font-weight: 650;
+}
+table.report-grid tr.act-pending td { background: #fbfcfe; }
+table.report-grid tr.act-pending td.num { color: var(--muted); }
+
+/* ===== 串码待办：手机端自报入口 =====
+   桌面版保持原样（表格第 1 列只有机型）；手机宽度下每行机型格多一个「自报」按钮，
+   点它把操作区提到 body 上做全屏抽屉，不用再横滑到最右列找入口。 */
+.imei-open,
+.imei-mobile-tip,
+.imei-grid .sheet-head,
+.imei-grid .sheet-close { display: none; }
+
+@media (max-width: 800px) {
+  /* 表格保留可读列宽（15 位串码不折行），横向滑动只为了看后面几列；
+     第一列吸住，所以「自报」入口永远在第一屏，不用滑。 */
+  .imei-grid { min-width: 560px; }
+  /* 第一列吸住：横向滑动看串码时，「自报」入口一直在 */
+  .imei-grid th:first-child,
+  .imei-grid td.col-model {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    min-width: 92px;
+    max-width: 116px;
+    background: #fff;
+    box-shadow: 1px 0 0 var(--line);
+  }
+  .imei-grid thead th:first-child { z-index: 3; background: #f8fafc; }
+  .imei-grid tr.act-pending td.col-model { background: #fbfcfe; }
+  .imei-grid .imei-open {
+    display: inline-flex;
+    margin-top: 6px;
+    height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .imei-mobile-tip {
+    display: block;
+    margin: 2px 0 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  /* JS 把这层挪到 body 上；fixed 全屏，表单在手机上一屏能填完 */
+  .act-wrap.sheet-open {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    display: block;
+    padding: 14px 14px calc(18px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .act-wrap.sheet-open .sheet-head {
+    display: block;
+    margin-bottom: 10px;
+    font-size: 15px;
+    font-weight: 650;
+    line-height: 1.4;
+    word-break: break-all;
+  }
+  .act-wrap.sheet-open .sheet-close {
+    display: inline-flex;
+    margin-bottom: 10px;
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .act-wrap.sheet-open details.imei-report > summary,
+  .act-wrap.sheet-open details.mark-form > summary {
+    padding: 10px 12px;
+    font-size: 15px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .act-wrap.sheet-open details.imei-report > summary { font-weight: 650; }
+  .act-wrap.sheet-open details.imei-report[open] > summary { border-radius: 10px 10px 0 0; }
+  .act-wrap.sheet-open form.imei-report-form,
+  .act-wrap.sheet-open details.mark-form form {
+    display: grid;
+    gap: 10px;
+    margin: 0;
+    padding: 12px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-top: 0;
+    border-radius: 0 0 10px 10px;
+  }
+  .act-wrap.sheet-open details.mark-form form {
+    border-radius: 10px;
+    margin: 8px 0;
+  }
+  .act-wrap.sheet-open form.imei-report-form select,
+  .act-wrap.sheet-open form.imei-report-form input[type="text"],
+  .act-wrap.sheet-open form.imei-report-form input[type="file"],
+  .act-wrap.sheet-open details.mark-form input[type="date"] {
+    width: 100%;
+    height: 40px;
+    font-size: 15px;
+  }
+  .act-wrap.sheet-open form button[type="submit"] {
+    width: 100%;
+    height: 44px;
+    font-size: 15px;
+  }
+  .act-wrap.sheet-open form.imei-report-form .muted { margin: 0; }
+  body.imei-sheet-lock { overflow: hidden; }
+}
+</style>
+</head>
+<body class="imei-page">
+  
+  <header class="top">
+    <div class="brand" title="b8af352 2026-11-09 14:40">运营商日报 </div>
+    <nav class="nav">
+      
+      
+      <a href="/today" class=""><span class="full">今日填报</span><span class="short">填报</span></a>
+      
+      
+      <a href="/deal" class=""><span class="full">触客</span><span class="short">触客</span></a>
+      
+      <a href="/advance" class=""><span class="full">垫资</span><span class="short">垫资</span></a>
+      <a href="/report" class="">报表</a>
+      
+      <a href="/imei" class="active"><span class="full">串码待办</span><span class="short">串码</span></a>
+      
+      <a href="/advisors" class=""><span class="full">顾问打分</span><span class="short">顾问</span></a>
+      
+      
+      
+      
+      <a href="/settings" class="">设置</a>
+      <form method="post" action="/logout" class="logout-form">
+        <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+        <button type="submit">退出</button>
+      </form>
+    </nav>
+    <div class="who">海安人民</div>
+  </header>
+  
+  <main class="wrap">
+    
+      
+    
+    
+
+<div class="page-head">
+  <div class="page-title">
+    <h1>串码待办</h1>
+    <p class="muted">顺差机器办没办移动合约 · 清单截至 2026-11-08 · <strong>本月已售未办</strong> · 存量宽限至 11-16</p>
+  </div>
+  <form method="get" class="page-filters"><span class="chip">本月已售未办</span></form>
+</div>
+
+<div class="kpi-row">
+  <div class="kpi">
+    <div class="muted">本月已售未办</div>
+    <div class="kpi-num">8</div>
+    <div class="muted">本店 · 截至 11-08</div>
+  </div>
+  <div class="kpi">
+    <div class="muted">历史未办</div>
+    <div class="kpi-num">3</div>
+    <div class="muted">已过 7 天 · 已折叠</div>
+  </div>
+  <div class="kpi">
+    <div class="muted">7 天内到期</div>
+    <div class="kpi-num">8</div>
+    <div class="muted">这几天要催</div>
+  </div>
+  <div class="kpi">
+    <div class="muted">待激活</div>
+    <div class="kpi-num">0</div>
+    <div class="muted">异地异网，改串机激活</div>
+  </div>
+  <div class="kpi">
+    <div class="muted">门店已自报</div>
+    <div class="kpi-num">0</div>
+    <div class="muted">含截图</div>
+  </div>
+</div>
+
+
+
+
+
+
+
+
+
+
+<div class="card" id="store-5">
+  <h2>海安人民 <span class="muted">本月 8 台</span></h2>
+  <p class="muted">TZ南通市海安人民中路vivo专卖店</p>
+  <p class="imei-mobile-tip">每行机型下面的「自报」直接点，不用往左滑；想看串码、状态再滑表格。</p><p class="muted" style="margin: 2px 0px 8px;">本月已售未办 · 按售出日排，越快到期越靠前</p>
+<div class="report-table-scroll">
+  <table class="data report-grid imei-grid">
+    <thead>
+      <tr>
+        <th>机型</th>
+        <th>串码</th>
+        <th>已售</th>
+        <th>剩余</th>
+        <th>清单状态</th>
+        <th>门店自报</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      
+      <tr class="">
+        <td class="col-model">
+          Y600全网通(8+256G) 宝石蓝<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-866648087081815" aria-expanded="false" aria-label="填报 866648087081815">自报</a>
+        </td>
+        <td class="num">866648087081815</td>
+        <td class="num">6 天</td>
+        <td class="num ">
+          
+            剩 1 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-866648087081815">
+          <div class="sheet-head">Y600全网通(8+256G) 宝石蓝 · 866648087081815</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648087081815" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648087081815" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648087081815" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-02" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y600 Pro全网通(12+256G) 皓月黑<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-869209088191850" aria-expanded="false" aria-label="填报 869209088191850">自报</a>
+        </td>
+        <td class="num">869209088191850</td>
+        <td class="num">6 天</td>
+        <td class="num ">
+          
+            剩 1 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-869209088191850">
+          <div class="sheet-head">Y600 Pro全网通(12+256G) 皓月黑 · 869209088191850</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869209088191850" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869209088191850" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869209088191850" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-02" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y500s全网通(8+256G) 曜石黑<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-869489082367918" aria-expanded="false" aria-label="填报 869489082367918">自报</a>
+        </td>
+        <td class="num">869489082367918</td>
+        <td class="num">5 天</td>
+        <td class="num ">
+          
+            剩 2 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-869489082367918">
+          <div class="sheet-head">Y500s全网通(8+256G) 曜石黑 · 869489082367918</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082367918" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082367918" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082367918" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-03" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y500s全网通(8+256G) 曜石黑<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-869489082377610" aria-expanded="false" aria-label="填报 869489082377610">自报</a>
+        </td>
+        <td class="num">869489082377610</td>
+        <td class="num">5 天</td>
+        <td class="num ">
+          
+            剩 2 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-869489082377610">
+          <div class="sheet-head">Y500s全网通(8+256G) 曜石黑 · 869489082377610</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082377610" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082377610" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489082377610" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-03" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y500s全网通(8+256G) 凤迎金<div class="muted">王建文</div>
+          <a class="btn imei-open" href="#act-869489084070635" aria-expanded="false" aria-label="填报 869489084070635">自报</a>
+        </td>
+        <td class="num">869489084070635</td>
+        <td class="num">5 天</td>
+        <td class="num ">
+          
+            剩 2 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-869489084070635">
+          <div class="sheet-head">Y500s全网通(8+256G) 凤迎金 · 869489084070635</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489084070635" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489084070635" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="869489084070635" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-03" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y600 Pro全网通(12+512G) 浮光金<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-861832080582392" aria-expanded="false" aria-label="填报 861832080582392">自报</a>
+        </td>
+        <td class="num">861832080582392</td>
+        <td class="num">1 天</td>
+        <td class="num ">
+          
+            剩 6 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-861832080582392">
+          <div class="sheet-head">Y600 Pro全网通(12+512G) 浮光金 · 861832080582392</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="861832080582392" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="861832080582392" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="861832080582392" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-07" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          Y600全网通(8+256G) 宝石蓝<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-866648086127015" aria-expanded="false" aria-label="填报 866648086127015">自报</a>
+        </td>
+        <td class="num">866648086127015</td>
+        <td class="num">1 天</td>
+        <td class="num ">
+          
+            剩 6 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-866648086127015">
+          <div class="sheet-head">Y600全网通(8+256G) 宝石蓝 · 866648086127015</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648086127015" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648086127015" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="866648086127015" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-07" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+      <tr class="">
+        <td class="col-model">
+          S60全网通(16+512G) 星星海<div class="muted">朱冬芹</div>
+          <a class="btn imei-open" href="#act-868579083108930" aria-expanded="false" aria-label="填报 868579083108930">自报</a>
+        </td>
+        <td class="num">868579083108930</td>
+        <td class="num">1 天</td>
+        <td class="num ">
+          
+            剩 6 天
+            
+          
+        </td>
+        <td>待观察
+          
+        </td>
+        <td>
+          
+            <span class="muted">未报</span>
+          
+        </td>
+        <td class="col-act">
+          <div class="act-wrap" id="act-868579083108930">
+          <div class="sheet-head">S60全网通(16+512G) 星星海 · 868579083108930</div>
+          <button type="button" class="btn ghost sheet-close">关闭</button>
+          
+          <details class="imei-report">
+            <summary>自报</summary>
+            <form method="post" action="/imei/report" enctype="multipart/form-data" class="imei-report-form">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="868579083108930" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <select name="action">
+                <option value="已办">已办</option><option value="已退货">已退货</option><option value="待核">待核</option>
+              </select>
+              <select name="biz_type" required="">
+                <option value="" selected="" disabled="">业务类型（必选）</option>
+                <option value="AI手机合约">AI手机合约</option><option value="直降合约">直降合约</option><option value="顺差让利">顺差让利</option><option value="送2G流量">送2G流量</option><option value="其他">其他</option>
+              </select>
+              <div class="muted biz-hint" hidden=""></div>
+              <input type="text" name="note" maxlength="200" placeholder="说明（可选，如受理单号）" style="">
+              <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" style="">
+              <button type="submit">提交</button>
+            </form>
+          </details>
+          
+          <details class="mark-form">
+            <summary>客户类型</summary>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="868579083108930" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="异网" style="">
+              <button type="submit">标记异网需手动激活</button>
+            </form>
+            
+            <form method="post" action="/imei/mark">
+              <input type="hidden" name="_csrf_token" value="d47050620ca01e36276c8c3b63da418c" style="">
+              <input type="hidden" name="imei" value="868579083108930" style="">
+              <input type="hidden" name="back" value="/imei?" style="">
+              <input type="hidden" name="mark" value="已激活" style="">
+              <input type="date" name="act_date" required="" max="2026-11-09" min="2026-11-07" style="">
+              <p class="muted">按门店实际用改串机激活的日期填（不早于售出日、不晚于今天），不用上传照片。</p>
+              <button type="submit">已激活（从这天起算 7 天）</button>
+            </form>
+            
+          </details>
+          
+          
+          </div>
+        </td>
+      </tr>
+      
+    </tbody>
+  </table>
+</div><details class="imei-history" style="margin-top: 14px; border-top: 1px dashed var(--line-strong); padding-top: 12px;">
+    <style>
+      details.imei-history > summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px; font-size:13px; font-weight:650; color:var(--ink); }
+      details.imei-history > summary::-webkit-details-marker { display:none; }
+      details.imei-history > summary::before { content:'▸'; color:var(--muted); font-size:12px; }
+      details.imei-history[open] > summary::before { content:'▾'; }
+      details.imei-history > summary .muted { font-weight:400; }
+    </style>
+    <summary>还有 3 台历史未办 <span class="muted">（10-31 售出，已不在最新清单）</span></summary>
+    <p class="muted" style="margin:8px 0 6px">这些是更早的存量，不在最新清单里；点开可补报，办完自动移出。</p>
+    <div class="report-table-scroll">
+      <table class="data report-grid imei-grid">
+        <thead><tr><th>机型</th><th>串码</th><th>已售</th><th>剩余</th><th>清单状态</th><th>门店自报</th><th></th></tr></thead>
+        <tbody>
+    <tr>
+      <td class="col-model">Y600 Pro全网通(12+512G) 皓月黑<div class="muted">朱冬芹</div>
+        <a class="btn imei-open" href="#" onclick="return false" aria-label="补报 860345080948332">补报</a>
+      </td>
+      <td class="num">860345080948332</td>
+      <td class="num">7 天</td>
+      <td class="num">剩 0 天</td>
+      <td>确认未办<div><span class="chip">历史</span></div></td>
+      <td><span class="muted">未报</span></td>
+      <td class="col-act"><a class="btn ghost" href="#" onclick="return false" style="font-size:12px;padding:4px 9px">补报</a></td>
+    </tr>
+    <tr>
+      <td class="col-model">S60全网通(12+512G) 初夏绿<div class="muted">王建文</div>
+        <a class="btn imei-open" href="#" onclick="return false" aria-label="补报 862379089560754">补报</a>
+      </td>
+      <td class="num">862379089560754</td>
+      <td class="num">7 天</td>
+      <td class="num">剩 0 天</td>
+      <td>确认未办<div><span class="chip">历史</span></div></td>
+      <td><span class="muted">未报</span></td>
+      <td class="col-act"><a class="btn ghost" href="#" onclick="return false" style="font-size:12px;padding:4px 9px">补报</a></td>
+    </tr>
+    <tr>
+      <td class="col-model">S60全网通(12+512G) 仲夏夜<div class="muted">朱冬芹</div>
+        <a class="btn imei-open" href="#" onclick="return false" aria-label="补报 868051088324516">补报</a>
+      </td>
+      <td class="num">868051088324516</td>
+      <td class="num">7 天</td>
+      <td class="num">剩 0 天</td>
+      <td>确认未办<div><span class="chip">历史</span></div></td>
+      <td><span class="muted">未报</span></td>
+      <td class="col-act"><a class="btn ghost" href="#" onclick="return false" style="font-size:12px;padding:4px 9px">补报</a></td>
+    </tr></tbody>
+      </table>
+    </div></details><p class="muted" style="margin: 10px 0px 0px;">已办完、已退省库的机器不显示；历史里补报后也会自动移出。</p>
+
+  
+</div>
+
+
+
+  </main>
+  
+  
+  
+
+</body></html>

@@ -7,7 +7,7 @@
 
     # 试跑：不写库，顺便和待查清单对账
     python3 scripts/import_mobile_export.py 移动导出_20261112.tsv --dry-run \
-        --check 南通待查_20261111/南通_待查串号_全量.txt
+        --check docs/data/南通待查_20261111/南通_待查串号_全量.txt
 
     # 真写
     python3 scripts/import_mobile_export.py 移动导出_20261112.tsv \

@@ -1,0 +1,56 @@
+2026-11-10 12:59:36,292 [WARNING] begin_immediate 在已有事务内调用，写锁保护失效
+PASS 懒建 imei_pool_lock + 2 索引（老库不漏建）  ['idx_imei_pool_lock_store', 'imei_pool_lock', 'uniq_imei_pool_lock_open']
+PASS 锁表初始 0 行
+summary 前: {'open': 73, 'overdue': 0, 'unmapped': 0, 'pool_unmapped': 0, 'pool': 0, 'claimed': 0}
+PASS 导入前 unmapped=0（生产 14 台待建店被挡在库外）
+PASS pool 与 pool_unmapped 未混（库存池仍 0）
+导入: 读 22 行 入库 22 台 mode=ledger 未匹配店 6 家
+PASS 旧行全列哈希 0 变化  changed=0
+PASS 新增行数 = 导入台数  added=22 written=22
+PASS 总行数 = 前 + 新增
+PASS seen=0 不变（13）  seen0=13
+summary 后: {'open': 73, 'overdue': 0, 'unmapped': 22, 'pool_unmapped': 22, 'pool': 0, 'claimed': 0}
+PASS SQL 池行数 = 22  sql=22
+PASS pool_rows(unmapped) 行数 = SQL  22
+PASS summary.unmapped == pool_unmapped == 22  22/22
+PASS open 不变（待建店不进 open）  73
+PASS overdue 不变（NULL 行不计 summary.overdue）  0
+PASS 池子里有超期行且照常列出（no date gate）  8 台 remain<0
+PASS 超期行不因超期被过滤：池行 = 22 含超期
+PASS 按 dispatch_store 分组（非空店数 > 1）  6 组
+PASS 分组台数合计 = 池行数  22
+PASS 待建店行 sold_day 全有值  空 sold_day=0
+PASS 带数据标记的行仍在池子里（只展示不筛选）  5 台带标记
+PASS 池子页页头台数 = SQL 池行数  共 22 台
+PASS 池子页有「已过 7 天窗口」提示（只提示不拦）
+PASS 池子页小字「照常能办」
+PASS 逐店视图列出串码 = 该店池行（TZ南通海门三星镇vivo体验店）  page=6 sql=6
+PASS 行上「照常可以办」小字
+PASS 提交按钮可用（不 disabled）
+PASS 超期行带「已过 7 天窗口」chip
+PASS 逐店视图出现数据标记 chip（TZ南通海门三星镇vivo体验店）
+PASS 默认 tab 仍是库存池，不混池子行  重叠=0
+页头「待建店待办」抓到: 待建店待办 22
+PASS /imei 页头出现「待建店待办 22 台」
+代办 POST: 200 命中本店代办提示: True
+PASS 代办 POST 200 且页面提示「本店代办」
+PASS 锁表 1 行，claim_store_id = 代办店
+PASS 锁行 report_id 已回填
+PASS 自报门店 = 代办店
+PASS imei_todo.store_id 仍 NULL（不写回，防被下份清单覆盖）
+PASS 池子 -1（已办移出池）  21
+PASS summary.claimed = 1（代办单独计，不改 reported 口径）  claimed=1
+PASS pool_claims 能看到本店代办的这台
+PASS /imei 页出现「本店代办（其他店售出）」区
+冲突提示: 这台已被 海门金花 在 11-10 12:59 办理，不用重复报
+PASS 别店再抢 → ValueError
+PASS 提示里有代办店简称（不回显全名）
+PASS 提示里没有对方报告内容（无 biz_type）
+PASS 非 admin 释放锁被拒
+PASS 释放不删行（仍 1 行 + released_at）
+PASS /imei/export 200  200
+PASS 自报导出多「原售出店 / 是否本店代办」  imei,门店,结论,业务类型,POS证据类型,类型一致性,核销结论,备注,截图,报人,时间,客户类型,手动激活日,原售出店,是否本店代办
+PASS 导出首行含 BOM 处理正确（去 BOM 后解析）
+PASS 全程结束后旧 91 行全列哈希仍 0 变化  changed=0
+
+FAIL 条数: 0

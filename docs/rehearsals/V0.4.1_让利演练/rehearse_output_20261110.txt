@@ -1,0 +1,26 @@
+PASS 懒建 imei_decl + 3 索引（老库不漏建）  新增 4 个对象
+PASS 声明表初始 0 行  
+PASS 副本里有门店  
+PASS 新机器在池子里  池子 1 台
+PASS 成交生成了待核声明  
+PASS 状态是待核  
+PASS 金额是档位快照  100 元
+PASS 这台立刻从池子消失  池子 1 → 0
+PASS imei_todo 没被改动（status/seen 原样）  
+PASS 待核**不进**垫资合计  0.0 → 0.0
+PASS 管理员确认 1 笔  
+PASS 落了 paid=0 的垫资（进待兑付）  
+PASS ext_id 带声明 id  imei:869999990000001:1
+PASS biz_date = 成交日  2026-11-02
+PASS 确认后合计恰好 +100  0.0 → 100.0
+PASS 重复确认幂等（不重复落钱）  
+PASS 作废待核后回池（守恒 +1）  池子 1
+PASS 二次成交生成新声明  
+PASS 退机再卖确认成功（ext_id 不撞唯一索引）  
+PASS 已兑付作废：原行保留 + 一条负数冲账  624 → 625
+PASS 冲账金额是负的档位  
+PASS 冲账后合计回到基线  100.0 → 0.0
+PASS 演练结束待核归零  n=0
+PASS 待核金额 = 声明快照之和  
+
+PASS 24 / FAIL 0

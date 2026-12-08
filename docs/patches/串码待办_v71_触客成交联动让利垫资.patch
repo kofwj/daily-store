@@ -1,0 +1,1849 @@
+diff --git a/app/backup.py b/app/backup.py
+index 4deef93..e5d691e 100644
+--- a/app/backup.py
++++ b/app/backup.py
+@@ -14,6 +14,12 @@ BACKUP_DIR_NAME = "backups"
+ BACKUP_PREFIX = "store_daily_"
+ MAX_KEEP = 20
+ REQUIRED_TABLES = ("stores", "users", "metrics", "daily_reports", "daily_facts", "advance_posts")
++# V0.4.01 之后的表：备份里**有就校验结构，没有不算缺**。
++# 为什么不像上面那样硬要求：升级前的备份本来就没有这张表，硬要求会让老备份
++# 直接恢复不了；而那些备份里本来也没有声明，不存在丢数据的可能。
++OPTIONAL_TABLES = {
++    "imei_decl": {"id", "imei", "store_id", "biz_date", "rebate_cents", "state"},
++}
+ MAX_RESTORE_BYTES = 32 * 1024 * 1024
+ FINGERPRINT_NAME = ".last_offsite_fp"
+ 
+@@ -153,6 +159,12 @@ def restore_bytes(data: bytes) -> Path:
+             advance_cols = {row[1] for row in probe.execute("PRAGMA table_info(advance_posts)")}
+             if not {"id", "store_id", "biz_date", "paid"} <= advance_cols:
+                 raise ValueError("备份表结构不完整：advance_posts")
++            for table, need in OPTIONAL_TABLES.items():
++                if table not in names:
++                    continue
++                cols = {row[1] for row in probe.execute(f"PRAGMA table_info({table})")}
++                if not need <= cols:
++                    raise ValueError(f"备份表结构不完整：{table}")
+         except sqlite3.DatabaseError as exc:
+             # 魔数对但页损坏/加密/截断的文件会在这里炸，转成预期错误给用户看
+             raise ValueError("备份文件损坏，读不出来") from exc
+diff --git a/app/db_advances.py b/app/db_advances.py
+index 14eb76d..8eccf28 100644
+--- a/app/db_advances.py
++++ b/app/db_advances.py
+@@ -133,7 +133,8 @@ def record_advance(
+         ).fetchone()
+         if row is None:
+             raise ValueError("missing")
+-        if (row["source"] or "") == "sesame":
++        # 官方导入（芝麻）与系统自动生成（顺差让利）都不许手改：要改只能作废再来
++        if (row["source"] or "") in ("sesame", "imei"):
+             raise ValueError("imported_locked")
+         if int(row["paid"] or 0):
+             raise ValueError("paid_locked")
+@@ -204,10 +205,10 @@ def delete_advance(
+     row = get_advance(conn, advance_id, store_id)
+     if row is None:
+         return False
+-    is_sesame = (row["source"] or "") == "sesame"
+-    if is_sesame and not allow_imported:
++    is_imported = (row["source"] or "") in ("sesame", "imei")
++    if is_imported and not allow_imported:
+         raise ValueError("imported_locked")
+-    if int(row["paid"] or 0) and not (is_sesame and allow_imported):
++    if int(row["paid"] or 0) and not (is_imported and allow_imported):
+         return False
+     before = _snapshot(row)  # get_advance() 已按元返回
+     conn.execute("DELETE FROM advance_posts WHERE id=? AND store_id=?", (advance_id, store_id))
+@@ -249,7 +250,8 @@ def set_advance_paid(
+         else:
+             # 芝麻导入的记录「导入即已兑」，不进取消兑付；与其他路径对 sesame 的保护一致
+             cur = conn.execute(
+-                "UPDATE advance_posts SET paid=0, paid_at='', paid_by=NULL, updated_at=? WHERE id=? AND paid=1 AND source!='sesame'",
++                "UPDATE advance_posts SET paid=0, paid_at='', paid_by=NULL, updated_at=? "
++                "WHERE id=? AND paid=1 AND source NOT IN ('sesame','imei')",
+                 (now_s, old["id"]),
+             )
+         if cur.rowcount <= 0:
+@@ -357,8 +359,8 @@ def advance_paid_totals(
+             SUM(CASE WHEN IFNULL(paid, 0)=0 THEN 1 ELSE 0 END) AS unpaid_n,
+             ROUND(SUM(CASE WHEN IFNULL(paid, 0)=0
+                            THEN broadband + rebate + other + sesame ELSE 0 END) / 100.0, 2) AS unpaid_total,
+-            SUM(CASE WHEN IFNULL(paid, 0)=1 AND source!='sesame' THEN 1 ELSE 0 END) AS revert_n,
+-            ROUND(SUM(CASE WHEN IFNULL(paid, 0)=1 AND source!='sesame'
++            SUM(CASE WHEN IFNULL(paid, 0)=1 AND source NOT IN ('sesame','imei') THEN 1 ELSE 0 END) AS revert_n,
++            ROUND(SUM(CASE WHEN IFNULL(paid, 0)=1 AND source NOT IN ('sesame','imei')
+                            THEN broadband + rebate + other + sesame ELSE 0 END) / 100.0, 2) AS revert_total
+         FROM advance_posts
+         WHERE {' AND '.join(where)}
+diff --git a/app/db_deals.py b/app/db_deals.py
+index 74bbf66..ea8e3d2 100644
+--- a/app/db_deals.py
++++ b/app/db_deals.py
+@@ -22,6 +22,7 @@ def _deal_payload(
+     opener: str,
+     note: str,
+     text: str,
++    imei: str = "",
+ ) -> Dict[str, Any]:
+     return {
+         "user_id": user_id,
+@@ -35,6 +36,7 @@ def _deal_payload(
+         "opener": (opener or "").strip()[:40],
+         "note": (note or "").strip()[:1000],
+         "text": (text or "").strip()[:2000],
++        "imei": (imei or "").strip()[:32],
+         "updated_at": _now(),
+     }
+ 
+@@ -51,6 +53,7 @@ _DEAL_SNAPSHOT_FIELDS = (
+     "opener",
+     "note",
+     "text",
++    "imei",
+ )
+ 
+ 
+@@ -109,6 +112,44 @@ def record_deal_edit(
+         ),
+     )
+ 
++
++def _own_store_of(conn: sqlite3.Connection, imei: str) -> str:
++    """库存登记店（快照用）。对不上就留空，不猜。"""
++    if not imei:
++        return ""
++    row = conn.execute("SELECT own_store FROM imei_todo WHERE imei=?", (imei,)).fetchone()
++    return str(row["own_store"] or "") if row is not None else ""
++
++
++def _sync_decl(
++    conn: sqlite3.Connection,
++    *,
++    store_id: int,
++    deal_id: int,
++    imei: str,
++    closed: bool,
++    day: date,
++    user_id: int,
++) -> Dict[str, Any]:
++    """成交与「顺差声明/待核垫资」同生同死（同一事务内调用）。
++
++    只处理 `imei_decl`：**不写 `imei_todo`**（用户每天导库存会覆盖 status/sold_day，
++    写了也会被冲掉）。串码撞车不抛错——触客条数是 KPI，不能因为串码就丢记录。
++    """
++    from . import db_decl
++
++    return dict(db_decl.sync_deal(
++        conn,
++        store_id=int(store_id),
++        deal_id=int(deal_id),
++        imei=imei,
++        closed=bool(closed),
++        biz_date=day,
++        user_id=int(user_id),
++        own_store=_own_store_of(conn, imei),
++    ))
++
++
+ def record_deal_post(
+     conn: sqlite3.Connection,
+     *,
+@@ -124,6 +165,7 @@ def record_deal_post(
+     opener: str = "",
+     note: str = "",
+     text: str = "",
++    imei: str = "",
+     deal_id: Optional[int] = None,
+     biz_date: Optional[date] = None,
+ ) -> int:
+@@ -141,6 +183,7 @@ def record_deal_post(
+         opener=opener,
+         note=note,
+         text=text,
++        imei=imei,
+     )
+     existing_id = None
+     existing_row = None
+@@ -175,7 +218,7 @@ def record_deal_post(
+             UPDATE deal_posts
+             SET user_id=:user_id, updated_at=:updated_at, closed=:closed, model=:model,
+                 phone=:phone, spend=:spend, hall_query=:hall_query, recommend=:recommend,
+-                student=:student, opener=:opener, note=:note, text=:text
++                student=:student, opener=:opener, note=:note, text=:text, imei=:imei
+             WHERE id=:id
+             """,
+             {**payload, "id": existing_id},
+@@ -190,14 +233,16 @@ def record_deal_post(
+             before=before,
+             after=after,
+         )
++        _sync_decl(conn, store_id=store_id, deal_id=existing_id, imei=payload["imei"],
++                   closed=bool(closed), day=day, user_id=user_id)
+         return existing_id
+     cur = conn.execute(
+         """
+         INSERT INTO deal_posts(
+             store_id, user_id, created_at, updated_at, biz_date, closed, model,
+-            phone, spend, hall_query, recommend, student, opener, note, text
++            phone, spend, hall_query, recommend, student, opener, note, text, imei
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             store_id,
+@@ -215,6 +260,7 @@ def record_deal_post(
+             payload["opener"],
+             payload["note"],
+             payload["text"],
++            payload["imei"],
+         ),
+     )
+     new_id = require_lastrowid(cur)
+@@ -228,8 +274,18 @@ def record_deal_post(
+         before={},
+         after=after,
+     )
++    _sync_decl(
++        conn,
++        store_id=store_id,
++        deal_id=new_id,
++        imei=payload["imei"],
++        closed=bool(closed),
++        day=day,
++        user_id=user_id,
++    )
+     return new_id
+ 
++
+ def count_deal_posts(
+     conn: sqlite3.Connection,
+     store_id: Optional[int],
+@@ -348,8 +404,18 @@ def delete_deal_post(
+         after={},
+         note="删除成交",
+     )
++    # 触客删了，派生出来的声明与待核垫资跟着作废（已兑付的走负数冲账）
++    from . import db_decl
++
++    db_decl.void_by_deal(
++        conn,
++        deal_id=int(deal_id),
++        reason="触客删除",
++        user_id=int(user_id) if user_id is not None else int(row["user_id"] or 0),
++    )
+     return True
+ 
++
+ def deal_counts(
+     conn: sqlite3.Connection,
+     store_ids: Iterable[int],
+diff --git a/app/db_decl.py b/app/db_decl.py
+new file mode 100644
+index 0000000..a61fadc
+--- /dev/null
++++ b/app/db_decl.py
+@@ -0,0 +1,551 @@
++"""顺差串码声明 + 待核让利垫资（一张表两用，V0.4.01）。
++
++为什么只有一张表：
++- 「这台顺差机卖出去了」和「这笔购机让利要垫资」是同一个事件的两种视角，
++  合成一条 `imei_decl` 记录，就不再需要第二张表去关联它们；
++- 状态只有三个：`待核 / 已确认 / 作废`。已兑付之后的改动靠 `advance_posts`
++  的负数冲账行表达，不新增状态。
++
++为什么待核不进 `advance_posts`：
++- 那张表的金额被十几处直接求和（垫资页 KPI、兑付页合计、结算底稿的实际酬金列）。
++  加一个「未确认」状态位，就要挨个加过滤，漏一处就是静默多算钱。
++- 待在 `imei_decl` 里，确认前一分钱不参与任何合计，现有钱口径零改动。
++
++为什么不写 `imei_todo`：
++- 用户每天导库存清单，`import_rows` 会 UPSERT 覆盖 `status / store_id / sold_day`，
++  写进去也会被冲掉。
++- 出池改用查询谓词 `live_decl_sql()`（池子排除有有效声明的串码），
++  跟 `imei_todo.status` 无关；声明一作废，这台自动回池。
++
++两条来源汇到同一个出口：
++- `src='deal'`：触客成交时选串码（主动路）；
++- `src='report'`：串码待办自报「已办 + 顺差让利」（兜底路，卖出去却没填触客的机器）。
++"""
++from __future__ import annotations
++
++import sqlite3
++from datetime import date
++from typing import Any, Dict, Iterable, List, Optional, Sequence
++
++from .db_core import _now, begin_immediate, require_lastrowid, today_local
++from .db_core import sql_in as _store_in
++
++# 声明状态
++DECL_PENDING = "待核"
++DECL_CONFIRMED = "已确认"
++DECL_VOID = "作废"
++DECL_STATES = (DECL_PENDING, DECL_CONFIRMED, DECL_VOID)
++
++# 来源
++SRC_DEAL = "deal"
++SRC_REPORT = "report"
++
++# 触发垫资的业务类型：只有「顺差让利」是购机让利垫资。
++# AI手机合约 / 直降合约 / 送2G流量 只闭环待办，不产生购机让利垫资（口径见实施计划 §1）。
++REBATE_BIZ = "顺差让利"
++
++# 让利档位（分）。默认 100 元/台，管理员可在设置页改。
++DEFAULT_REBATE_CENTS = 10000
++REBATE_SETTING = "imei_rebate_cents"
++
++_SCHEMA_STMTS = (
++    """
++    CREATE TABLE IF NOT EXISTS imei_decl (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        imei TEXT NOT NULL,
++        store_id INTEGER NOT NULL REFERENCES stores(id),
++        own_store TEXT NOT NULL DEFAULT '',
++        deal_id INTEGER,
++        report_id INTEGER,
++        src TEXT NOT NULL DEFAULT 'deal',
++        biz_date TEXT NOT NULL,
++        rebate_cents INTEGER NOT NULL DEFAULT 0,
++        state TEXT NOT NULL DEFAULT '待核',
++        advance_id INTEGER,
++        confirmed_by INTEGER,
++        confirmed_at TEXT NOT NULL DEFAULT '',
++        void_reason TEXT NOT NULL DEFAULT '',
++        voided_at TEXT NOT NULL DEFAULT '',
++        user_id INTEGER,
++        created_at TEXT NOT NULL
++    )
++    """,
++    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_imei_decl_live ON imei_decl(imei) WHERE state <> '作废'",
++    "CREATE INDEX IF NOT EXISTS idx_imei_decl_queue ON imei_decl(state, biz_date)",
++    "CREATE INDEX IF NOT EXISTS idx_imei_decl_advance ON imei_decl(advance_id)",
++)
++
++_SCHEMA_OBJECTS = ("imei_decl", "uniq_imei_decl_live", "idx_imei_decl_queue", "idx_imei_decl_advance")
++
++
++def ensure(conn: sqlite3.Connection) -> None:
++    """懒建声明表（与 imei_todo / aux_queries 同款做法，不写迁移号）。"""
++    existing = {
++        str(r[0])
++        for r in conn.execute(
++            "SELECT name FROM sqlite_master WHERE name IN (%s)"
++            % ",".join("?" * len(_SCHEMA_OBJECTS)),
++            _SCHEMA_OBJECTS,
++        )
++    }
++    if len(existing) < len(_SCHEMA_OBJECTS):
++        for stmt in _SCHEMA_STMTS:
++            conn.execute(stmt)
++
++
++def live_decl_sql(alias: str = "t") -> str:
++    """「有未作废声明」的 SQL 片段（唯一来源）。
++
++    调用方把它塞进 WHERE 即可：``AND {live_decl_sql()}``。
++    语义：这台串码已经由某家店声明卖出、且声明没被作废——也就是「已办」。
++    """
++    return (
++        f"EXISTS (SELECT 1 FROM imei_decl d "
++        f"WHERE d.imei={alias}.imei AND d.state<>'{DECL_VOID}')"
++    )
++
++
++def no_live_decl_sql(alias: str = "t") -> str:
++    """「没有未作废声明」= 还在池子里的 SQL 片段（唯一来源）。"""
++    return "NOT " + live_decl_sql(alias)
++
++
++def rebate_cents(conn: sqlite3.Connection) -> int:
++    """当前让利档位（分）。非法值回默认，不让设置页的脏数据把金额改掉。"""
++    row = conn.execute("SELECT value FROM app_meta WHERE key=?", (REBATE_SETTING,)).fetchone()
++    try:
++        value = int(str(row[0] if row else "").strip())
++    except (TypeError, ValueError, IndexError):
++        return DEFAULT_REBATE_CENTS
++    if value < 0 or value > 100_000_00:
++        return DEFAULT_REBATE_CENTS
++    return value
++
++
++def set_rebate_cents(conn: sqlite3.Connection, cents: int) -> None:
++    conn.execute(
++        "INSERT INTO app_meta(key, value) VALUES(?, ?) "
++        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
++        (REBATE_SETTING, str(int(cents))),
++    )
++
++
++def live_decl(conn: sqlite3.Connection, imei: str) -> Optional[sqlite3.Row]:
++    """这台串码当前的有效声明（没有就 None）。"""
++    ensure(conn)
++    return conn.execute(
++        "SELECT * FROM imei_decl WHERE imei=? AND state<>? ORDER BY id DESC LIMIT 1",
++        (str(imei).strip(), DECL_VOID),
++    ).fetchone()
++
++
++def _insert_decl(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    store_id: int,
++    own_store: str,
++    src: str,
++    biz_date: date,
++    rebate: int,
++    deal_id: Optional[int],
++    report_id: Optional[int],
++    user_id: Optional[int],
++) -> int:
++    cur = conn.execute(
++        """
++        INSERT INTO imei_decl(
++            imei, store_id, own_store, deal_id, report_id, src, biz_date,
++            rebate_cents, state, user_id, created_at
++        )
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        """,
++        (
++            str(imei).strip(),
++            int(store_id),
++            (own_store or "").strip()[:80],
++            int(deal_id) if deal_id else None,
++            int(report_id) if report_id else None,
++            src,
++            biz_date.isoformat(),
++            int(rebate),
++            DECL_PENDING,
++            int(user_id) if user_id else None,
++            _now(),
++        ),
++    )
++    return require_lastrowid(cur)
++
++
++def create_from_deal(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    store_id: int,
++    own_store: str = "",
++    deal_id: int,
++    biz_date: date,
++    user_id: Optional[int] = None,
++) -> Dict[str, Any]:
++    """触客成交生成（或复用）一条待核垫资声明。
++
++    返回值给页面提示用：
++    - ``{"created": True, "decl_id": N, "rebate_cents": M}`` 新建；
++    - ``{"created": False, "reason": "declared", "owner": "某店"}`` 这台已被别家声明卖出，
++      **不报错、不影响触客保存**（触客条数是 KPI，不能因为串码撞了就丢）；
++    - ``{"created": False, "reason": "duplicate"}`` 本单已经有一条有效声明（重复提交）。
++    调用方必须已经在写事务里（``record_deal_post`` 已 ``BEGIN IMMEDIATE``）。
++    """
++    ensure(conn)
++    imei = str(imei or "").strip()
++    if not imei:
++        return {"created": False, "reason": "empty"}
++    cur = live_decl(conn, imei)
++    if cur is not None:
++        if deal_id and cur["deal_id"] and int(cur["deal_id"]) == int(deal_id):
++            return {"created": False, "reason": "duplicate", "decl_id": int(cur["id"])}
++        owner = conn.execute(
++            "SELECT short_name, name FROM stores WHERE id=?", (int(cur["store_id"]),)
++        ).fetchone()
++        who = (owner["short_name"] or owner["name"] or "") if owner else ""
++        return {"created": False, "reason": "declared", "owner": who}
++    rebate = rebate_cents(conn)
++    decl_id = _insert_decl(
++        conn,
++        imei=imei,
++        store_id=store_id,
++        own_store=own_store,
++        src=SRC_DEAL,
++        biz_date=biz_date,
++        rebate=rebate,
++        deal_id=deal_id,
++        report_id=None,
++        user_id=user_id,
++    )
++    return {"created": True, "decl_id": decl_id, "rebate_cents": rebate}
++
++
++def create_from_report(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    store_id: int,
++    own_store: str = "",
++    report_id: int,
++    biz_date: Optional[date] = None,
++    user_id: Optional[int] = None,
++) -> Dict[str, Any]:
++    """串码待办自报「已办 + 顺差让利」生成待核垫资（兜底路）。
++
++    已经由成交闭环的机器不再生成第二条（幂等返回 ``duplicate``），
++    门店看到的是「已由成交闭环」，不是报错。
++    """
++    ensure(conn)
++    imei = str(imei or "").strip()
++    if not imei:
++        return {"created": False, "reason": "empty"}
++    cur = live_decl(conn, imei)
++    if cur is not None:
++        return {"created": False, "reason": "duplicate", "decl_id": int(cur["id"])}
++    rebate = rebate_cents(conn)
++    decl_id = _insert_decl(
++        conn,
++        imei=imei,
++        store_id=store_id,
++        own_store=own_store,
++        src=SRC_REPORT,
++        biz_date=biz_date or today_local(),
++        rebate=rebate,
++        deal_id=None,
++        report_id=report_id,
++        user_id=user_id,
++    )
++    return {"created": True, "decl_id": decl_id, "rebate_cents": rebate}
++
++
++def _advance_row(conn: sqlite3.Connection, advance_id: Optional[int]) -> Optional[sqlite3.Row]:
++    if not advance_id:
++        return None
++    return conn.execute("SELECT * FROM advance_posts WHERE id=?", (int(advance_id),)).fetchone()
++
++
++def void_decl(
++    conn: sqlite3.Connection,
++    decl: sqlite3.Row | Dict[str, Any],
++    *,
++    reason: str,
++    user_id: Optional[int] = None,
++    cascade_advance: bool = True,
++) -> Dict[str, Any]:
++    """作废一条声明（行不删，留审计）。
++
++    级联规则（实施计划 §5）：
++    - 待核：直接作废，池子里立刻回到这台；
++    - 已确认、未兑付：删掉对应的垫资行（现有 ``delete_advance`` 允许删未兑付），再作废；
++    - 已确认、已兑付：**不删原行**，写一条负数冲账（``ext_id`` 带 ``:R``），再作废。
++    """
++    ensure(conn)
++    row = decl
++    state = str(row["state"] or "")
++    if state == DECL_VOID:
++        return {"voided": False, "reason": "already_void"}
++    out: Dict[str, Any] = {"voided": True, "state": state}
++    adv = _advance_row(conn, row["advance_id"]) if cascade_advance else None
++    if adv is not None:
++        if int(adv["paid"] or 0):
++            from .db_advances import cents_to_yuan, record_advance
++
++            imei = str(row["imei"])
++            decl_id = int(row["id"])
++            record_advance(
++                conn,
++                store_id=int(row["store_id"]),
++                user_id=int(user_id) if user_id else int(row["user_id"] or 0),
++                biz_date=date.fromisoformat(str(row["biz_date"])[:10]),
++                phone=str(adv["phone"] or ""),
++                rebate=-cents_to_yuan(row["rebate_cents"]),
++                note=f"作废冲账 {imei} · {reason}",
++                source="imei",
++                ext_id=f"imei:{imei}:{decl_id}:R",
++            )
++            out["reversed"] = True
++        else:
++            from .db_advances import delete_advance
++
++            # allow_imported：自动生成的行本来就不许手删，这里是「作废」这一条正规路径
++            delete_advance(
++                conn,
++                int(adv["id"]),
++                int(row["store_id"]),
++                user_id=int(user_id) if user_id else int(row["user_id"] or 0),
++                allow_imported=True,
++            )
++            out["deleted_advance"] = int(adv["id"])
++    conn.execute(
++        "UPDATE imei_decl SET state=?, void_reason=?, voided_at=? WHERE id=?",
++        (DECL_VOID, (reason or "").strip()[:120], _now(), int(row["id"])),
++    )
++    return out
++
++
++def void_by_deal(
++    conn: sqlite3.Connection,
++    *,
++    deal_id: int,
++    reason: str,
++    user_id: Optional[int] = None,
++) -> int:
++    """触客覆盖 / 改未成交 / 删除时，作废这张单名下所有有效声明。"""
++    ensure(conn)
++    rows = conn.execute(
++        "SELECT * FROM imei_decl WHERE deal_id=? AND state<>?", (int(deal_id), DECL_VOID)
++    ).fetchall()
++    n = 0
++    for row in rows:
++        void_decl(conn, row, reason=reason, user_id=user_id)
++        n += 1
++    return n
++
++
++def sync_deal(
++    conn: sqlite3.Connection,
++    *,
++    store_id: int,
++    deal_id: int,
++    imei: str,
++    closed: bool,
++    biz_date: date,
++    user_id: Optional[int] = None,
++    own_store: str = "",
++) -> Dict[str, Any]:
++    """让声明跟着触客单走：串码变了废旧开新，改成未成交就作废，一致则不动。
++
++    调用方是 ``record_deal_post``（同一个 ``BEGIN IMMEDIATE`` 事务内），
++    所以触客与声明同生同死，不会只写一半。
++    """
++    ensure(conn)
++    imei = str(imei or "").strip()
++    kept = 0
++    rows = conn.execute(
++        "SELECT * FROM imei_decl WHERE deal_id=? AND state<>?", (int(deal_id), DECL_VOID)
++    ).fetchall()
++    for row in rows:
++        same = bool(closed) and str(row["imei"]) == imei
++        if same:
++            kept += 1
++            continue
++        void_decl(
++            conn,
++            row,
++            reason="触客改成未成交" if not closed else "触客换了串码",
++            user_id=user_id,
++        )
++    if not closed or not imei:
++        return {"created": False, "kept": kept, "reason": "not_closed" if not closed else "no_imei"}
++    if kept:
++        return {"created": False, "kept": kept, "reason": "unchanged"}
++    return create_from_deal(
++        conn,
++        imei=imei,
++        store_id=store_id,
++        own_store=own_store,
++        deal_id=deal_id,
++        biz_date=biz_date,
++        user_id=user_id,
++    )
++
++
++def confirm(
++    conn: sqlite3.Connection,
++    decl_ids: Iterable[int | str],
++    *,
++    user_id: int,
++) -> Dict[str, Any]:
++    """管理员一键确认：待核 → 已确认，并落一条 ``paid=0`` 的垫资（进待兑付）。
++
++    ``biz_date`` 用**成交日**（用户 2026-11-10 拍板：31 号的垫资 1、2 号确认，
++    照样算上月），所以跨月确认不会把账算到本月。
++    金额用声明里的**快照**，月中改档不影响已有待核。
++    """
++    ensure(conn)
++    ids = [int(i) for i in decl_ids if str(i).isdigit() or isinstance(i, int)]
++    if not ids:
++        return {"confirmed": 0, "skipped": 0}
++    from .db_advances import cents_to_yuan, record_advance
++
++    begin_immediate(conn)
++    confirmed = 0
++    skipped = 0
++    for decl_id in ids:
++        row = conn.execute("SELECT * FROM imei_decl WHERE id=?", (decl_id,)).fetchone()
++        if row is None or str(row["state"] or "") != DECL_PENDING:
++            skipped += 1
++            continue
++        amount = cents_to_yuan(row["rebate_cents"])
++        if amount <= 0:
++            skipped += 1
++            continue
++        phone = ""
++        if row["deal_id"]:
++            deal = conn.execute(
++                "SELECT phone, model FROM deal_posts WHERE id=?", (int(row["deal_id"]),)
++            ).fetchone()
++            if deal is not None:
++                phone = str(deal["phone"] or "")
++        model = ""
++        todo = conn.execute("SELECT model FROM imei_todo WHERE imei=?", (str(row["imei"]),)).fetchone()
++        if todo is not None:
++            model = str(todo["model"] or "")
++        note = f"顺差让利 · {row['imei']}"
++        if model:
++            note += f" · {model}"
++        adv_id = record_advance(
++            conn,
++            store_id=int(row["store_id"]),
++            user_id=int(user_id),
++            biz_date=date.fromisoformat(str(row["biz_date"])[:10]),
++            phone=phone,
++            rebate=amount,
++            note=note[:500],
++            source="imei",
++            ext_id=f"imei:{row['imei']}:{int(row['id'])}",
++            paid=False,
++        )
++        conn.execute(
++            "UPDATE imei_decl SET state=?, advance_id=?, confirmed_by=?, confirmed_at=? WHERE id=?",
++            (DECL_CONFIRMED, adv_id, int(user_id), _now(), decl_id),
++        )
++        confirmed += 1
++    return {"confirmed": confirmed, "skipped": skipped}
++
++
++def pending_rows(
++    conn: sqlite3.Connection,
++    *,
++    start: Optional[date] = None,
++    end: Optional[date] = None,
++    store_ids: Optional[Sequence[int]] = None,
++    limit: int = 0,
++) -> List[Dict[str, Any]]:
++    """待核清单（管理员用），带门店、机型、号码、来源、快照金额。"""
++    ensure(conn)
++    where = ["d.state=?"]
++    params: List[Any] = [DECL_PENDING]
++    if start:
++        where.append("d.biz_date>=?")
++        params.append(start.isoformat())
++    if end:
++        where.append("d.biz_date<=?")
++        params.append(end.isoformat())
++    if store_ids is not None:
++        clause, ids = _store_in("d.store_id", store_ids)
++        where.append(clause)
++        params.extend(ids)
++    sql = f"""
++        SELECT d.*, st.name AS store_name, st.short_name AS store_short,
++               t.model AS model, t.own_store AS todo_own_store,
++               dp.phone AS phone, dp.model AS deal_model,
++               ROUND(d.rebate_cents / 100.0, 2) AS rebate
++        FROM imei_decl d
++        LEFT JOIN stores st ON st.id = d.store_id
++        LEFT JOIN imei_todo t ON t.imei = d.imei
++        LEFT JOIN deal_posts dp ON dp.id = d.deal_id
++        WHERE {' AND '.join(where)}
++        ORDER BY d.biz_date, d.id
++    """
++    if limit:
++        sql += " LIMIT ?"
++        params.append(int(limit))
++    return [dict(row) for row in conn.execute(sql, params)]
++
++
++def summary(conn: sqlite3.Connection, store_ids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
++    """待核笔数与金额（按分累加，不飘小数）。"""
++    ensure(conn)
++    where = ["state=?"]
++    params: List[Any] = [DECL_PENDING]
++    if store_ids is not None:
++        clause, ids = _store_in("store_id", store_ids)
++        where.append(clause)
++        params.extend(ids)
++    row = conn.execute(
++        f"""
++        SELECT COUNT(*) AS n, SUM(rebate_cents) AS cents
++        FROM imei_decl WHERE {' AND '.join(where)}
++        """,
++        params,
++    ).fetchone()
++    n = int(row["n"] or 0)
++    cents = int(row["cents"] or 0)
++    return {"n": n, "cents": cents, "total": round(cents / 100.0, 2)}
++
++
++def confirmed_totals(conn: sqlite3.Connection, start: date, end: date) -> Dict[str, Any]:
++    """区间内已确认的笔数与快照金额（对账用，不读垫资表）。"""
++    ensure(conn)
++    row = conn.execute(
++        """
++        SELECT COUNT(*) AS n, SUM(rebate_cents) AS cents
++        FROM imei_decl
++        WHERE state=? AND biz_date>=? AND biz_date<=?
++        """,
++        (DECL_CONFIRMED, start.isoformat(), end.isoformat()),
++    ).fetchone()
++    n = int(row["n"] or 0)
++    cents = int(row["cents"] or 0)
++    return {"n": n, "cents": cents, "total": round(cents / 100.0, 2)}
++
++
++def deal_decl(conn: sqlite3.Connection, deal_id: int) -> Optional[sqlite3.Row]:
++    """这张触客单当前挂着的有效声明（页面回显用）。"""
++    ensure(conn)
++    return conn.execute(
++        "SELECT * FROM imei_decl WHERE deal_id=? AND state<>? ORDER BY id DESC LIMIT 1",
++        (int(deal_id), DECL_VOID),
++    ).fetchone()
++
++
++def cents_text(cents: int) -> str:
++    """分 → 元文本（有小数留两位，整数不留 .00）。"""
++    value = int(cents or 0) / 100.0
++    return f"{value:.0f}" if value % 1 == 0 else f"{value:.2f}"
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 0e33d01..7cb5816 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -33,6 +33,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+ 
+ from .db_core import _now, begin_immediate, today_local
+ from .db_core import sql_in as _store_in
++from .db_decl import ensure as _ensure_decl
++from .db_decl import no_live_decl_sql
+ 
+ # 门店能自报的三种结论。前两种是「有答案」，待核是「我还得问」。
+ # 「非本店」2026-11-09 用户拍板下线：新报不接受，老记录仍原样显示/导出。
+@@ -419,6 +421,33 @@ _COLUMNS = {
+ }
+ 
+ 
++def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str, Any]]:
++    """触客成交时按串码找池子里那台（全 15 位或尾号 6 位都认）。
++
++    只认 `未售 + seen=1 + 无有效声明` 的机器——也就是真正还在池子里的。
++    返回 None 表示「池子里没有这台」，交给调用方提示，不自由手输建脏串码。
++    """
++    ensure(conn)
++    q = re.sub(r"\s+", "", str(query or ""))
++    if not q.isdigit() or len(q) < 6:
++        return None
++    rows = conn.execute(
++        f"""
++        SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.asof
++        FROM imei_todo t
++        WHERE t.seen=1 AND t.status=?
++          AND {no_live_decl_sql()}
++          AND t.imei LIKE ?
++        ORDER BY t.imei
++        LIMIT 2
++        """,
++        (STATUS_STOCK, f"%{q}"),
++    ).fetchall()
++    if len(rows) != 1:
++        return None
++    return dict(rows[0])
++
++
+ def ensure(conn: sqlite3.Connection) -> None:
+     # 不用 executescript：sqlite3.executescript 会先发隐式 COMMIT，若外层正握着写事务会被提前提交；
+     # 先只读查 sqlite_master / table_info，表与索引齐备时零 DDL 执行、零表结构锁。
+@@ -441,6 +470,8 @@ def ensure(conn: sqlite3.Connection) -> None:
+         for name, decl in added.items():
+             if name not in have:
+                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
++    # 声明表跟 imei 表同生：池子/待办谓词都引用它，查询前必须存在
++    _ensure_decl(conn)
+ 
+ 
+ def user_in_imei_scope(conn: sqlite3.Connection, user: Any) -> bool:
+@@ -776,7 +807,10 @@ def todo_rows(
+     params: List[Any] = []
+     if show != "all":
+         marks = ",".join("?" * len(CLOSED_STATES))
+-        where.append(f"t.state NOT IN ({marks}) AND COALESCE(r.action,'') NOT IN ('已办','已退货')")
++        where.append(
++            f"t.state NOT IN ({marks}) AND COALESCE(r.action,'') NOT IN ('已办','已退货')"
++            f" AND {no_live_decl_sql('t')}"
++        )
+         params = [*CLOSED_STATES, *params]
+     if rule_ver is not None:
+         where.append("COALESCE(t.rule_ver,1)=?")
+@@ -1211,6 +1245,7 @@ def mark_summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> List[Dic
+         LEFT JOIN latest_r r ON r.imei = t.imei
+         WHERE t.seen=1 AND t.status=? AND t.state NOT IN ({closed_marks})
+           AND COALESCE(r.action, '') NOT IN ({closed_marks})
++          AND {no_live_decl_sql()}
+           AND {clause}
+         GROUP BY t.store_id
+         ORDER BY pending_n DESC, open_n DESC
+@@ -1309,11 +1344,12 @@ def pool_summary(
+         ]
+     rows = list(
+         conn.execute(
+-            """
++            f"""
+             SELECT t.own_store, COUNT(*) AS n,
+                    COUNT(DISTINCT CASE WHEN t.model<>'' THEN t.model END) AS models
+             FROM imei_todo t
+             WHERE t.seen=1 AND t.status=?
++              AND {no_live_decl_sql()}
+             GROUP BY t.own_store ORDER BY n DESC
+             """,
+             (STATUS_STOCK,),
+@@ -1321,9 +1357,10 @@ def pool_summary(
+     )
+     models: Dict[str, List[Dict[str, Any]]] = {}
+     for row in conn.execute(
+-        """
+-        SELECT own_store, model, COUNT(*) AS n FROM imei_todo
+-        WHERE seen=1 AND status=? GROUP BY own_store, model ORDER BY own_store, n DESC
++        f"""
++        SELECT own_store, model, COUNT(*) AS n FROM imei_todo t
++        WHERE t.seen=1 AND t.status=? AND {no_live_decl_sql()}
++        GROUP BY own_store, model ORDER BY own_store, n DESC
+         """,
+         (STATUS_STOCK,),
+     ):
+@@ -1382,12 +1419,13 @@ def pool_rows(
+             sql += " LIMIT ?"
+             pool_params = [*pool_params, int(limit)]
+         return enrich([dict(row) for row in conn.execute(sql, pool_params)])
+-    sql = """
++    sql = f"""
+         SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.store_id,
+                t.sold_day, t.asof, s.name AS store_name, s.short_name AS store_short
+         FROM imei_todo t
+         LEFT JOIN stores s ON s.id = t.store_id
+         WHERE t.seen=1 AND t.status=?
++          AND {no_live_decl_sql()}
+         ORDER BY t.own_store, t.model, t.imei
+     """
+     params: List[Any] = [STATUS_STOCK]
+@@ -1436,6 +1474,7 @@ def summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> Dict[str, Any
+           WHERE t.seen=1 AND t.status=?
+             AND t.state NOT IN ({closed_marks})
+             AND COALESCE(r.action, '') NOT IN ({closed_marks})
++            AND {no_live_decl_sql()}
+             AND {clause}
+         ),
+         calc AS (
+@@ -1491,8 +1530,10 @@ def summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> Dict[str, Any
+             where_params,
+         ).fetchone()[0]
+     pool = conn.execute(
+-        "SELECT COUNT(*) FROM imei_todo WHERE seen=1 AND status=?", (STATUS_STOCK,)
++        f"SELECT COUNT(*) FROM imei_todo t WHERE t.seen=1 AND t.status=? AND {no_live_decl_sql()}",
++        (STATUS_STOCK,),
+     ).fetchone()[0]
++
+     # 本店代办：待建店池子里由**本店**（claim_store_id）已经锁定的台数（未释放）
+     claimed = 0
+     if ids:
+diff --git a/app/db_schema.py b/app/db_schema.py
+index 456a5a2..5a1a448 100644
+--- a/app/db_schema.py
++++ b/app/db_schema.py
+@@ -162,7 +162,8 @@ CREATE TABLE IF NOT EXISTS deal_posts (
+     student INTEGER NOT NULL DEFAULT 0,
+     opener TEXT NOT NULL DEFAULT '',
+     note TEXT NOT NULL DEFAULT '',
+-    text TEXT NOT NULL DEFAULT ''
++    text TEXT NOT NULL DEFAULT '',
++    imei TEXT NOT NULL DEFAULT ''
+ );
+ CREATE INDEX IF NOT EXISTS idx_deal_posts_store_date ON deal_posts(store_id, biz_date);
+ 
+@@ -348,6 +349,8 @@ _DEAL_POST_EXTRA_COLUMNS = {
+     "opener": "ALTER TABLE deal_posts ADD COLUMN opener TEXT NOT NULL DEFAULT ''",
+     "note": "ALTER TABLE deal_posts ADD COLUMN note TEXT NOT NULL DEFAULT ''",
+     "text": "ALTER TABLE deal_posts ADD COLUMN text TEXT NOT NULL DEFAULT ''",
++    # V0.4.01：成交时选的顺差串码。空 = 这单没关联顺差机，行为与以前完全一致。
++    "imei": "ALTER TABLE deal_posts ADD COLUMN imei TEXT NOT NULL DEFAULT ''",
+ }
+ 
+ def _apply_new_columns(conn: sqlite3.Connection, statements: Dict[str, str], cols: set) -> None:
+@@ -388,7 +391,8 @@ def _ensure_deal_posts(conn: sqlite3.Connection) -> None:
+             student INTEGER NOT NULL DEFAULT 0,
+             opener TEXT NOT NULL DEFAULT '',
+             note TEXT NOT NULL DEFAULT '',
+-            text TEXT NOT NULL DEFAULT ''
++            text TEXT NOT NULL DEFAULT '',
++            imei TEXT NOT NULL DEFAULT ''
+         )
+         """
+     )
+diff --git a/app/deal.py b/app/deal.py
+index d289412..bb47b42 100644
+--- a/app/deal.py
++++ b/app/deal.py
+@@ -47,6 +47,7 @@ def render_deal(
+     opener: str = "",
+     note: str = "",
+     show_phone: str = "0",
++    imei: str = "",
+ ) -> str:
+     store = (store_name or "").strip() or "未选门店"
+     model = (model or "").strip()
+@@ -89,6 +90,7 @@ def form_values(raw: Mapping[str, str] | None = None, *, posted: bool = False) -
+         "hall_query": raw.get("hall_query") or default_on,
+         "recommend": (raw.get("recommend") or "").strip(),
+         "closed": raw.get("closed") or "0",
++        "imei": (raw.get("imei") or "").strip()[:32],
+         "student": raw.get("student") or "0",
+         "show_phone": raw.get("show_phone") or "0",
+         "opener": (raw.get("opener") or "").strip(),
+@@ -105,7 +107,7 @@ def form_from_row(row) -> dict:
+         "hall_query": "1" if int(row["hall_query"] or 0) else "0",
+         "recommend": row["recommend"] or "",
+         "closed": "1" if int(row["closed"] or 0) else "0",
+-        "student": "1" if int(row["student"] or 0) else "0",
++        "imei": (row["imei"] or "") if "imei" in row.keys() else "",
+         "show_phone": "0",
+         "opener": row["opener"] or "",
+         "note": row["note"] or "",
+diff --git a/app/templates/advance.html b/app/templates/advance.html
+index c954a7b..731ac9b 100644
+--- a/app/templates/advance.html
++++ b/app/templates/advance.html
+@@ -18,6 +18,7 @@
+     {% endif %}
+     {% endif %}
+     {% if is_admin %}
++    <a class="btn ghost" href="{{ url_for('advance_pending', month=month.strftime('%Y-%m')) }}">让利待核{% if pending_totals.n %} · {{ pending_totals.n }} 笔{% endif %}</a>
+     <a class="btn ghost" href="{{ url_for('sesame_week_page') }}">芝麻周报 / 导入明细</a>
+     <a class="btn ghost" href="{{ url_for('advance_pay', month=month.strftime('%Y-%m')) }}">去兑付</a>
+     {% endif %}
+@@ -71,6 +72,44 @@
+ </form>
+ {% endif %}
+ 
++{% if pending %}
++<div class="card">
++  <div class="records-toolbar">
++    <strong>让利待核 · {{ pending|length }} 笔</strong>
++    <span class="muted">{{ '%.2f'|format(pending_totals.total) }} 元 · 确认后才进兑付，未确认不计入合计</span>
++  </div>
++  <div class="table-wrap">
++    <table class="data">
++      <thead>
++        <tr>
++          <th class="left">成交日</th>
++          {% if all_stores %}<th class="left">门店</th>{% endif %}
++          <th class="left">串码</th>
++          <th class="left">机型</th>
++          <th class="left">号码</th>
++          <th class="left">来源</th>
++          <th>让利</th>
++        </tr>
++      </thead>
++      <tbody>
++        {% for r in pending %}
++        <tr>
++          <td class="left">{{ r.biz_date }}</td>
++          {% if all_stores %}<td class="left">{{ r.store_short or r.store_name }}</td>{% endif %}
++          <td class="left"><code>{{ r.imei }}</code></td>
++          <td class="left">{{ r.model or r.deal_model or '—' }}</td>
++          <td class="left">{{ r.phone|mask_phone if r.phone else '—' }}</td>
++          <td class="left">{{ '触客成交' if r.src == 'deal' else '门店自报' }}</td>
++          <td>{{ '%.2f'|format(r.rebate) }}</td>
++        </tr>
++        {% endfor %}
++      </tbody>
++    </table>
++  </div>
++  <p class="muted">这些是成交/自报自动生成的，别在这里手工再记一笔（会重复）。管理员在「让利待核」确认后才会进兑付。</p>
++</div>
++{% endif %}
++
+ <div class="card deal-records">
+   <div class="records-toolbar">
+     <strong>本月记录</strong>
+diff --git a/app/templates/advance_pending.html b/app/templates/advance_pending.html
+new file mode 100644
+index 0000000..269616e
+--- /dev/null
++++ b/app/templates/advance_pending.html
+@@ -0,0 +1,83 @@
++{% extends "base.html" %}
++{% from "_scope_filters.html" import scope_filters %}
++{% block title %}让利垫资 · 待核{% endblock %}
++{% block body %}
++<div class="page-head">
++  <div class="page-title">
++    <h1>让利垫资待核</h1>
++  </div>
++  <form method="get" class="page-filters">
++    <label class="filter">
++      <span>月份</span>
++      <input type="month" name="month" value="{{ month.strftime('%Y-%m') }}" onchange="this.form.submit()">
++    </label>
++    {{ scope_filters(scope.cities, scope.managers, city=scope.city, manager=scope.manager) }}
++    <a class="btn ghost" href="{{ url_for('advance_page', store_id='all') }}">回垫资</a>
++    <a class="btn ghost" href="{{ url_for('advance_pay', month=month.strftime('%Y-%m')) }}">去兑付</a>
++  </form>
++</div>
++
++<div class="kpi-row">
++  <div class="kpi"><div class="muted">待核（全部月份）</div><div class="kpi-num">{{ pending_total.n }}</div><div class="muted">{{ '%.2f'|format(pending_total.total) }} 元</div></div>
++  <div class="kpi"><div class="muted">本月待核</div><div class="kpi-num">{{ rows|length }}</div></div>
++  <div class="kpi"><div class="muted">档位</div><div class="kpi-num">{{ rebate }}</div><div class="muted">元/台</div></div>
++</div>
++
++<div class="card">
++  <p class="muted">
++    待核<b>不计入</b>任何垫资合计与酬金；确认后才进兑付。金额是生成那一刻的快照，改档位不影响这里。
++    账记在<b>成交日</b>所在月——上月最后一天成交的，本月确认照样算上月。
++  </p>
++  {% if rows %}
++  <form method="post" onsubmit="return confirm('确认后这笔进入待兑付，勾选的多笔会一起进');">
++    <input type="hidden" name="month" value="{{ month.strftime('%Y-%m') }}">
++    <div class="records-toolbar">
++      <strong>本月待核 {{ rows|length }} 笔</strong>
++      <span class="muted">勾选后可确认或作废</span>
++    </div>
++    <div class="table-wrap">
++      <table class="data">
++        <thead>
++          <tr>
++            <th><input type="checkbox" onclick="document.querySelectorAll('input[name=decl_id]').forEach(c=>c.checked=this.checked)"></th>
++            <th class="left">成交日</th>
++            <th class="left">门店</th>
++            <th class="left">串码</th>
++            <th class="left">机型</th>
++            <th class="left">号码</th>
++            <th class="left">来源</th>
++            <th>金额</th>
++          </tr>
++        </thead>
++        <tbody>
++          {% for r in rows %}
++          <tr>
++            <td><input type="checkbox" name="decl_id" value="{{ r.id }}"></td>
++            <td class="left">{{ r.biz_date }}</td>
++            <td class="left">{{ r.store_short or r.store_name }}</td>
++            <td class="left"><code>{{ r.imei }}</code></td>
++            <td class="left">{{ r.model or r.deal_model or '—' }}</td>
++            <td class="left">{{ r.phone|mask_phone if r.phone else '—' }}</td>
++            <td class="left">{{ '触客成交' if r.src == 'deal' else '门店自报' }}</td>
++            <td>{{ '%.2f'|format(r.rebate) }}</td>
++          </tr>
++          {% endfor %}
++        </tbody>
++      </table>
++    </div>
++    <div class="toolbar">
++      <button type="submit" name="action" value="confirm">确认勾选的（进待兑付）</button>
++      <button type="submit" name="action" value="void" class="ghost" onclick="return confirm('作废后这台会回到池子，已确认的会删掉或冲账，确定？')">作废勾选的</button>
++    </div>
++  </form>
++  <form method="post" onsubmit="return confirm('确认本月全部待核？')">
++    <input type="hidden" name="month" value="{{ month.strftime('%Y-%m') }}">
++    <div class="toolbar">
++      <button type="submit" name="action" value="confirm_all">全部确认（本月 {{ rows|length }} 笔）</button>
++    </div>
++  </form>
++  {% else %}
++  <p class="muted">这个月没有待核的让利垫资。门店成交时选了顺差串码、或在串码待办报「已办 + 顺差让利」，这里才会有东西。</p>
++  {% endif %}
++</div>
++{% endblock %}
+diff --git a/app/templates/deal.html b/app/templates/deal.html
+index 53fa030..d1d3a3d 100644
+--- a/app/templates/deal.html
++++ b/app/templates/deal.html
+@@ -40,6 +40,17 @@
+         <label>号码</label>
+         <input name="phone" value="{{ form.phone }}" inputmode="numeric" pattern="[0-9]{11}" maxlength="11" title="请输入11位手机号" placeholder="11位手机号" autocomplete="off">
+       </p>
++      <p>
++        <label>顺差串码<small class="muted">（可空）</small></label>
++        <input name="imei" value="{{ form.imei }}" inputmode="numeric" pattern="[0-9]{6,20}" maxlength="20"
++               title="填全 15 位或后 6 位；只在顺差池子里找得到才记"
++               placeholder="尾号 6 位或完整串码，不填不影响成交" autocomplete="off">
++        {% if form.imei %}
++        <span class="muted">已关联 {{ form.imei }}{% if form.imei_model %} · {{ form.imei_model }}{% endif %}</span>
++        {% else %}
++        <span class="muted">填了才记 100 元让利垫资（待核）</span>
++        {% endif %}
++      </p>
+       <p>
+         <label>消费</label>
+         <input name="spend" value="{{ form.spend }}" inputmode="decimal" pattern="\d+(\.\d{1,2})?" title="数字，最多两位小数" placeholder="如 99" autocomplete="off">
+@@ -76,6 +87,7 @@
+     <div class="deal-grid">
+       <p><label>机型</label><span>{{ form.model or '—' }}</span></p>
+       <p><label>号码</label><span>{{ form.phone or '—' }}</span></p>
++      <p><label>顺差串码</label><span>{{ form.imei or '—' }}</span></p>
+       <p><label>消费</label><span>{{ form.spend or '—' }}</span></p>
+       <p><label>推荐套餐</label><span>{{ form.recommend or '—' }}</span></p>
+       <p><label>开口人员</label><span>{{ form.opener or '—' }}</span></p>
+diff --git a/app/templates/settings.html b/app/templates/settings.html
+index 7552a80..736d944 100644
+--- a/app/templates/settings.html
++++ b/app/templates/settings.html
+@@ -239,6 +239,8 @@
+         <div class="rules-grid">
+           <p><label>小天才直降档位</label><input type="number" min="1" name="r_tier_xtc" value="{{ sesame_tier_rules['xtc'] }}"></p>
+           <p><label>AI手机档位</label><input type="number" min="1" name="r_tier_ai" value="{{ sesame_tier_rules['ai'] }}"></p>
++          <p><label>顺差让利垫资（元/台）</label><input type="number" min="0" step="1" name="r_imei_rebate" value="{{ imei_rebate_yuan }}"></p>
++          <p class="muted span-2">成交时选了顺差串码就按这个数生成「待核」垫资；已生成的待核按当时的数，改这里不影响历史。</p>
+         </div>
+       </div>
+       <div class="toolbar"><button type="submit">保存考核规则</button></div>
+diff --git a/app/views_advance.py b/app/views_advance.py
+index 712e0b3..75eff8a 100644
+--- a/app/views_advance.py
++++ b/app/views_advance.py
+@@ -11,7 +11,7 @@ import openpyxl
+ from flask import flash, g, redirect, render_template, request, session, url_for
+ from openpyxl.styles import Alignment, Font, PatternFill
+ 
+-from . import db, db_core, sesame
++from . import db, db_core, db_decl, sesame
+ from .helpers import (
+     _xlsx_safe,
+     accessible_stores,
+@@ -91,8 +91,17 @@ def _render_advance(conn, store, stores, form, is_admin, is_viewer, today_d, *,
+         kpi_ids = scope["ids"] if scope["active"] else [s["id"] for s in stores]
+         totals = _sum_totals(db.advance_month_totals(conn, kpi_ids, today_d).values())
+     totals["unpaid"] = sum(1 for r in rows if not int(r["paid"] or 0))
++    # 待核（成交/自报自动生成，未确认前不计入任何垫资合计）
++    pending_ids = None if all_stores else [int(store["id"])]
++    if all_stores and scoped_ids is not None:
++        pending_ids = [int(s) for s in scoped_ids]
++    pending = db_decl.pending_rows(conn, store_ids=pending_ids, limit=200)
++    pending_totals = db_decl.summary(conn, pending_ids)
+     return render_template(
+         "advance.html",
++        pending=pending,
++        pending_totals=pending_totals,
++        rebate_text=db_decl.cents_text(db_decl.rebate_cents(conn)),
+         store=store,
+         stores=stores,
+         all_stores=all_stores,
+@@ -260,6 +269,73 @@ def register_advance(app) -> None:
+         city_scope = request_scope(accessible_stores(conn))
+         return None if (sid or not city_scope["active"]) else city_scope["ids"]
+ 
++    @app.route("/advance/pending")
++    @admin_required
++    def advance_pending():
++        """待核让利垫资：成交/自报生成，管理员一键确认才进待兑付。
++
++        确认前一分钱不参与任何合计（声明待在 `imei_decl`，不进 `advance_posts`）。
++        确认时 `biz_date` 用成交日，所以 31 号的垫资 1、2 号确认照样算上月。
++        """
++        month_raw = (request.args.get("month") or "").strip()
++        month = parse_date(month_raw[:7] + "-01" if len(month_raw) >= 7 else "") or db.today_local()
++        month = month.replace(day=1)
++        month_end = _month_end(month)
++        with db.get_db() as conn:
++            stores = accessible_stores(conn)
++            city_scope = request_scope(stores)
++            store_ids = None
++            if city_scope["active"]:
++                store_ids = city_scope["ids"]
++            rows = db_decl.pending_rows(conn, start=month, end=month_end, store_ids=store_ids)
++            totals = db_decl.summary(conn, store_ids)
++            return render_template(
++                "advance_pending.html",
++                rows=rows,
++                month=month,
++                totals=totals,
++                pending_total=totals,
++                rebate=db_decl.cents_text(db_decl.rebate_cents(conn)),
++                scope=city_scope,
++            )
++
++    @app.route("/advance/pending", methods=["POST"])
++    @admin_required
++    def advance_pending_post():
++        action = (request.form.get("action") or "confirm").strip()
++        ids = request.form.getlist("decl_id")
++        if action == "confirm_all":
++            with db.get_db() as conn:
++                stores = accessible_stores(conn)
++                city_scope = request_scope(stores)
++                ids = [
++                    str(r["id"])
++                    for r in db_decl.pending_rows(
++                        conn, store_ids=city_scope["ids"] if city_scope["active"] else None
++                    )
++                ]
++        with db.get_db() as conn:
++            if action == "void":
++                n = 0
++                for one in ids:
++                    row = conn.execute(
++                        "SELECT * FROM imei_decl WHERE id=?", (int(one),)
++                    ).fetchone()
++                    if row is not None:
++                        db_decl.void_decl(
++                            conn, row, reason="管理员作废", user_id=g.user["id"]
++                        )
++                        n += 1
++                flash(f"已作废 {n} 笔待核", "ok")
++            else:
++                result = db_decl.confirm(conn, ids, user_id=g.user["id"])
++                msg = f"已确认 {result['confirmed']} 笔，进入待兑付"
++                if result["skipped"]:
++                    msg += f"；{result['skipped']} 笔状态已变，跳过"
++                flash(msg, "ok")
++        month = (request.form.get("month") or "").strip()
++        return redirect(url_for("advance_pending", month=month or None))
++
+     @app.route("/advance/pay")
+     @admin_required
+     def advance_pay():
+diff --git a/app/views_daily.py b/app/views_daily.py
+index 6c92172..af8baff 100644
+--- a/app/views_daily.py
++++ b/app/views_daily.py
+@@ -15,7 +15,7 @@ from flask import (
+     url_for,
+ )
+ 
+-from . import broadcast, db, deal, policy
++from . import broadcast, db, db_decl, db_imei, deal, policy
+ from .helpers import (
+     admin_required,
+     broadcast_compact_sections,
+@@ -46,6 +46,20 @@ from .metrics_seed import (
+     to_stored,
+ )
+ 
++# render_deal 认的字段（串码不进群播报，避免泄露；imei_model 只是页面回显用）
++_DEAL_RENDER_KEYS = (
++    "model",
++    "phone",
++    "spend",
++    "hall_query",
++    "recommend",
++    "closed",
++    "student",
++    "show_phone",
++    "opener",
++    "note",
++)
++
+ 
+ def register_daily(app) -> None:
+     @app.route("/today", methods=["GET", "POST"])
+@@ -249,7 +263,7 @@ def register_daily(app) -> None:
+                         values = deal.form_from_row(row)
+                         text = row["text"] or deal.render_deal(
+                             broadcast_store_name(store),
+-                            **{k: v for k, v in values.items() if k != "deal_id"},
++                            **{k: v for k, v in values.items() if k in _DEAL_RENDER_KEYS},
+                         )
+                         editable = deal.is_today_deal(row, today_d)
+                 if not values["opener"]:
+@@ -275,9 +289,26 @@ def register_daily(app) -> None:
+                     dup = db.find_latest_deal_by_phone(conn, store["id"], today_d, values["phone"])
+                     if dup is not None and int(dup["user_id"] or 0) != int(g.user["id"]):
+                         flash("同日同号已有一条记录（他人填的），提交后按规则覆盖", "warn")
++                # 成交时填了串码：只认池子里还在的那台（尾号 6 位也认）。
++                # 池子里没有就不记垫资，但触客照常保存——条数是 KPI，不能因为串码丢记录。
++                raw_imei = (values.get("imei") or "").strip()
++                if raw_imei:
++                    found = db_imei.find_stock_imei(conn, raw_imei)
++                    if found is None:
++                        flash(
++                            f"池子里没有「{raw_imei}」这台（可能已卖出或不在最新清单），"
++                            "这条触客照常保存，但不会记让利垫资",
++                            "warn",
++                        )
++                        values["imei"] = ""
++                    else:
++                        values["imei"] = found["imei"]
++                        if not values["model"].strip():
++                            values["model"] = str(found["model"] or "")
++                        values["imei_model"] = str(found["model"] or "")
+                 text = deal.render_deal(
+                     broadcast_store_name(store),
+-                    **{k: v for k, v in values.items() if k != "deal_id"},
++                    **{k: v for k, v in values.items() if k in _DEAL_RENDER_KEYS},
+                 )
+                 try:
+                     saved_id = db.record_deal_post(
+@@ -294,6 +325,7 @@ def register_daily(app) -> None:
+                         opener=values["opener"],
+                         note=values["note"],
+                         text=text,
++                        imei=values.get("imei", ""),
+                         deal_id=deal_id_int,
+                         biz_date=today_d,
+                     )
+@@ -305,6 +337,16 @@ def register_daily(app) -> None:
+                     return redirect(url_for("deal_records", store_id=store["id"]))
+                 values["deal_id"] = saved_id
+                 editable = True
++                if values.get("imei"):
++                    decl = db_decl.deal_decl(conn, saved_id)
++                    if decl is not None:
++                        flash(
++                            "已记让利垫资待核 "
++                            f"{db_decl.cents_text(decl['rebate_cents'])} 元（管理员确认后进兑付）",
++                            "ok",
++                        )
++                    else:
++                        flash("这台串码已被别家声明卖出，本条触客照常记，但没生成垫资", "warn")
+                 # 先提交放写锁，企微播报的网络调用不拖住其他店保存
+                 conn.commit()
+                 from . import wecom
+diff --git a/app/views_imei.py b/app/views_imei.py
+index d5f1483..cb4e184 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -26,7 +26,7 @@ from flask import (
+     url_for,
+ )
+ 
+-from . import db, db_core, db_imei
++from . import db, db_core, db_decl, db_imei
+ from .helpers import (
+     accessible_stores,
+     admin_required,
+@@ -497,7 +497,7 @@ def register_imei(app) -> None:
+                 flash("只读账号只能看，不能自报", "error")
+                 return redirect(back)
+             row = conn.execute(
+-                "SELECT store_id FROM imei_todo WHERE imei=?", (imei,)
++                "SELECT store_id, own_store FROM imei_todo WHERE imei=?", (imei,)
+             ).fetchone()
+             if row is None:
+                 flash("这条串码不在清单里，刷新后再试", "error")
+@@ -519,6 +519,7 @@ def register_imei(app) -> None:
+                 if not db.user_can_access_store(conn, g.user, store_id):
+                     # 写路径不静默落到别家店：宁可拒绝，也不能把结论记到别的店
+                     return Response("forbidden", status=403)
++            decl_note: dict = {}
+             upload = request.files.get("photo")
+             has_photo = upload is not None and bool(upload.filename)
+             # 送2G流量 / 顺差让利 系统没有记录：仅在报「已办」时先拦一道，别白存图片再报错
+@@ -564,7 +565,7 @@ def register_imei(app) -> None:
+                     )
+                     db_imei.attach_claim_report(conn, imei, report_id)
+                 else:
+-                    db_imei.add_report(
++                    report_id = db_imei.add_report(
+                         conn,
+                         imei=imei,
+                         store_id=store_id,
+@@ -574,11 +575,28 @@ def register_imei(app) -> None:
+                         photo=photo,
+                         user_id=g.user["id"],
+                     )
++                # 自报「已办 + 顺差让利」= 兜底路：与触客成交汇到同一个出口，
++                # 生成同一条待核垫资。已有声明就幂等返回，门店看到的是「已由成交闭环」。
++                if (
++                    action == "已办"
++                    and db_imei.norm_biz_type(biz_type) == db_decl.REBATE_BIZ
++                ):
++                    decl = db_decl.create_from_report(
++                        conn,
++                        imei=imei,
++                        store_id=store_id,
++                        own_store=str(row["own_store"] or ""),
++                        report_id=report_id,
++                        user_id=g.user["id"],
++                    )
++                    decl_note = decl
+             except ValueError as exc:
+                 flash(str(exc), "error")
+                 return redirect(back)
+         norm_biz = db_imei.norm_biz_type(biz_type) if action == "已办" else ""
+         suffix = f" · {norm_biz}" if norm_biz else ""
++        if decl_note and decl_note.get("created"):
++            suffix += f" · 已记让利垫资待核 {db_decl.cents_text(decl_note['rebate_cents'])} 元"
+         if pool_row is not None:
+             flash(f"已记下：{imei[-6:]} → {action}{suffix}（待建店 · 本店代办）", "ok")
+         else:
+diff --git a/app/views_settings.py b/app/views_settings.py
+index 0fb570f..c729ed7 100644
+--- a/app/views_settings.py
++++ b/app/views_settings.py
+@@ -19,7 +19,7 @@ from flask import (
+     url_for,
+ )
+ 
+-from . import backup, bulletin, db, incentive, invoice, sesame
++from . import backup, bulletin, db, db_decl, incentive, invoice, sesame
+ from .helpers import (
+     admin_required,
+     ascii_filename,
+@@ -239,6 +239,7 @@ def _render_settings(conn, tab: str):
+         },
+         incentive_rules=incentive_rules(conn),
+         sesame_tier_rules=sesame.tier_rules(conn),
++        imei_rebate_yuan=db_decl.cents_text(db_decl.rebate_cents(conn)),
+         advisor_penalty_divisor=db.get_setting(conn, "advisor_penalty_divisor", "4000") or "4000",
+         brand_form=brand_settings(conn),
+         company_form=company_names(conn),
+@@ -633,6 +634,13 @@ def _do_save_rules(conn):
+     db.set_setting(conn, "incentive_rules", json.dumps(rules, ensure_ascii=False))
+     divisor = max(1, parse_int(request.form.get("advisor_penalty_divisor"), 4000))
+     db.set_setting(conn, "advisor_penalty_divisor", str(divisor))
++    # 顺差让利垫资档位（元/台）→ 按分存；只影响之后新生成的待核，已生成的是快照
++    raw_rebate = (request.form.get("r_imei_rebate") or "").strip()
++    if raw_rebate:
++        try:
++            db_decl.set_rebate_cents(conn, db.yuan_to_cents(raw_rebate))
++        except (ValueError, TypeError):
++            flash("顺差让利档位没改：要填数字", "error")
+     # 芝麻档位：小天才 / AI 两个阈值，相等或非法视为没改用默认
+     try:
+         tier_xtc = int(request.form.get("r_tier_xtc") or sesame.TIER_DEFAULT_RULES["xtc"])
+diff --git a/docs/changelog.md b/docs/changelog.md
+index eaa783e..799962e 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,18 @@
+ ---
+ 
+ ## 2026-11-10
++- 顺差让利垫资 V0.4.01（触客成交联动顺差库存 + 让利垫资待核；计划里叫 V0.4.1，按仓库补丁号规则实际出号 V0.4.01）：
++  - **触客成交可以选顺差串码**：填全 15 位或后 6 位，只认池子里还在的那台；选中后按档位（默认 100 元/台）生成一笔「待核」让利垫资。不填不影响任何现有流程
++  - 这台机器**立刻从池子里消失**，但**不写 `imei_todo`**：新增表 `imei_decl` 记录声明，池子/待办查询加一个谓词排除它。为什么不改 `status`——用户每天导库存，`import_rows` 会 UPSERT 覆盖 `status/seen/sold_day`，写了也会被冲掉；声明一作废，这台自动回池
++  - **待核不进 `advance_posts`**：确认前一分钱不参与任何合计（垫资页 KPI、兑付页合计、结算底稿的实际酬金都不动），管理员在「让利待核」确认后才落一条 `paid=0` 的垫资进待兑付
++  - 账记在**成交日**所在月：31 号成交、次月 1、2 号确认或兑付，照样算上月
++  - 金额是**快照**：生成那一刻按当时档位定死，月中改档不影响已有待核；档位在设置页改（默认 100 元/台）
++  - 串码待办自报「已办 + 顺差让利」走**同一个出口**（兜底路：卖出去却没填触客的机器）；已有声明就幂等提示「已由成交闭环」，不报错、不生成第二条
++  - 触客改串码 / 改未成交 / 删除 → 派生声明跟着作废并回池；**已兑付**的不删原行，写一条负数冲账（`ext_id` 带 `:R`）
++  - 串码撞车**不影响触客保存**（条数是 KPI）：这台已被别家声明卖出时，触客照常记，只是不生成垫资
++  - 自动生成的垫资行与芝麻导入同等锁死：不能改金额、不能删，要改只能作废重来；也不进「批量取消兑付」
++  - 垫资页新增本店「让利待核」只读区（防止门店再手工记一遍）；管理员多一个「让利待核」入口
++  - `imei_decl` 进备份结构校验（备份里有就校验结构，没有不算缺——升级前的备份照样能恢复）
+ - 串码待办 V0.3.70（P3 一期 · 待建店池子跨店代办）：
+   - 新增「待建店待办」视图：`/imei/pool?tab=unmapped`，对象是**已售但销售门店还没建账号**的机器（`seen=1 AND status='已售' AND store_id IS NULL AND 未办`），按 POS 销售店（`dispatch_store`）分组；`tab` 默认仍是 `stock`（在库待售），库存池查询/文案/行为一律不动
+   - **不设任何日期门**：超期机器照常可见、照常可提交，页面只在超期行上标「已过 7 天窗口」+ 小字「只要移动库里能查到，照常可以办」，按钮与正常行完全相同（不灰化、无二次确认、不要求经理确认）。7 天窗只保留算账/催办含义
+diff --git a/tests/test_decl.py b/tests/test_decl.py
+new file mode 100644
+index 0000000..eca4b29
+--- /dev/null
++++ b/tests/test_decl.py
+@@ -0,0 +1,327 @@
++"""顺差声明 + 待核让利垫资（V0.4.1）。
++
++口径：
++- 触客成交选串码 → 一条待核声明；池子里那台立刻不显示（靠谓词，不写 imei_todo）；
++- 待核**不进** advance_posts，确认前不参与任何垫资合计；确认后才落 paid=0 进待兑付；
++- 账记在**成交日**所在月（31 号成交、次月确认照样算上月）；
++- 触客改串码/改未成交/删除 → 声明跟着作废；已兑付的写负数冲账，不删原行；
++- 自报「已办 + 顺差让利」走同一出口；已有声明就幂等，不报错；
++- 串码撞车**不影响触客保存**（触客条数是 KPI）。
++"""
++from datetime import date
++from io import BytesIO
++
++import pytest
++
++from app import db, db_core, db_deals, db_decl, db_imei
++
++STOCK_HEAD = "imei,store,model,sp,day,串码标签\n"
++ALPHA_CODE = "store-alpha"
++
++
++def _stock_csv(*rows):
++    return BytesIO((STOCK_HEAD + "".join(r + "\n" for r in rows)).encode("utf-8"))
++
++
++def _login(client, username="admin", pin="123456"):
++    client.post("/login", data={"username": username, "pin": pin})
++
++
++@pytest.fixture(autouse=True)
++def _freeze_today(monkeypatch):
++    """固定「今天」= 2026-11-02，天数/月份断言不随真实日期漂。"""
++    monkeypatch.setattr(db_core, "today_local", lambda: date(2026, 11, 2))
++    monkeypatch.setattr(db_imei, "today_local", lambda: date(2026, 11, 2))
++    monkeypatch.setattr(db_decl, "today_local", lambda: date(2026, 11, 2))
++    monkeypatch.setattr(db_deals, "today_local", lambda: date(2026, 11, 2))
++    monkeypatch.setattr(db, "is_locked", lambda *a, **k: False)
++
++
++def _store_id(code=ALPHA_CODE):
++    with db.get_db() as conn:
++        return conn.execute("SELECT id FROM stores WHERE code=?", (code,)).fetchone()["id"]
++
++
++def _import_stock(client, *rows):
++    return client.post(
++        "/imei/import",
++        data={"csv_file": (_stock_csv(*rows), "stock.csv"), "asof": "2026-11-02"},
++        content_type="multipart/form-data",
++        follow_redirects=True,
++    )
++
++
++def _stock_row(imei, model="Y600 Pro", store="示例市甲街vivo体验店"):
++    return f"{imei},{store},{model},小李,2026-11-01,移动顺差"
++
++
++def _make_store(client, imei="860000000000001"):
++    """导一台在库顺差机，返回串码。"""
++    _login(client)
++    _import_stock(client, _stock_row(imei))
++    return imei
++
++
++def _deal(conn, *, store_id, imei="", phone="15500000001", closed=True, day=None):
++    return db.record_deal_post(
++        conn,
++        store_id=store_id,
++        user_id=1,
++        closed=closed,
++        model="Y600 Pro",
++        phone=phone,
++        text="",
++        imei=imei,
++        biz_date=day or date(2026, 11, 2),
++    )
++
++
++def test_deal_with_imei_creates_pending_and_leaves_pool(client):
++    imei = _make_store(client)
++    sid = _store_id()
++    with db.get_db() as conn:
++        assert any(r["imei"] == imei for r in db_imei.pool_rows(conn))
++        deal_id = _deal(conn, store_id=sid, imei=imei)
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert decl is not None
++        assert decl["state"] == db_decl.DECL_PENDING
++        assert int(decl["rebate_cents"]) == db_decl.DEFAULT_REBATE_CENTS
++        # 出池靠谓词：imei_todo 一个字段都没被改
++        row = conn.execute("SELECT status, seen FROM imei_todo WHERE imei=?", (imei,)).fetchone()
++        assert row["status"] == db_imei.STATUS_STOCK
++        assert int(row["seen"]) == 1
++        assert not any(r["imei"] == imei for r in db_imei.pool_rows(conn))
++        # 待核不参与垫资合计
++        totals = db.advance_month_totals(conn, [sid], date(2026, 11, 2))
++        assert totals[sid]["rebate"] == 0.0
++
++
++def test_pending_not_in_advance_until_confirmed(client):
++    imei = _make_store(client, "860000000000002")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000002")
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert db.advance_month_totals(conn, [sid], date(2026, 11, 2))[sid]["total"] == 0.0
++        result = db_decl.confirm(conn, [decl["id"]], user_id=1)
++        assert result["confirmed"] == 1
++        totals = db.advance_month_totals(conn, [sid], date(2026, 11, 2))
++        assert totals[sid]["rebate"] == 100.0
++        adv = conn.execute(
++            "SELECT * FROM advance_posts WHERE source='imei' AND store_id=?", (sid,)
++        ).fetchone()
++        assert adv is not None
++        assert int(adv["paid"]) == 0  # 进待兑付，不是已兑
++        assert str(adv["ext_id"]) == f"imei:{imei}:{decl['id']}"
++        assert adv["phone"] == "15500000002"
++
++
++def test_confirm_twice_is_idempotent(client):
++    imei = _make_store(client, "860000000000003")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000003")
++        decl = db_decl.deal_decl(conn, deal_id)
++        db_decl.confirm(conn, [decl["id"]], user_id=1)
++        again = db_decl.confirm(conn, [decl["id"]], user_id=1)
++        assert again["confirmed"] == 0 and again["skipped"] == 1
++        n = conn.execute("SELECT COUNT(*) FROM advance_posts WHERE source='imei'").fetchone()[0]
++        assert n == 1
++
++
++def test_cross_month_confirm_uses_deal_date(client):
++    """31 号成交、次月确认，账仍记在上个月（用户 2026-11-10 拍板）。"""
++    imei = _make_store(client, "860000000000004")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(
++            conn, store_id=sid, imei=imei, phone="15500000004", day=date(2026, 10, 31)
++        )
++        decl = db_decl.deal_decl(conn, deal_id)
++        db_decl.confirm(conn, [decl["id"]], user_id=1)
++        adv = conn.execute("SELECT biz_date FROM advance_posts WHERE source='imei'").fetchone()
++        assert adv["biz_date"] == "2026-10-31"
++
++
++def test_void_pending_returns_to_pool(client):
++    imei = _make_store(client, "860000000000005")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000005")
++        decl = db_decl.deal_decl(conn, deal_id)
++        db_decl.void_decl(conn, decl, reason="管理员作废", user_id=1)
++        assert any(r["imei"] == imei for r in db_imei.pool_rows(conn))
++        assert db.advance_month_totals(conn, [sid], date(2026, 11, 2))[sid]["total"] == 0.0
++
++
++def test_resale_after_void_does_not_collide(client):
++    """退机后再卖：ext_id 带声明 id，第二条不会撞唯一索引。"""
++    imei = _make_store(client, "860000000000006")
++    sid = _store_id()
++    with db.get_db() as conn:
++        first = _deal(conn, store_id=sid, imei=imei, phone="15500000006")
++        decl1 = db_decl.deal_decl(conn, first)
++        db_decl.confirm(conn, [decl1["id"]], user_id=1)
++        db_decl.void_by_deal(conn, deal_id=first, reason="退货", user_id=1)
++        second = _deal(conn, store_id=sid, imei=imei, phone="15500000007")
++        decl2 = db_decl.deal_decl(conn, second)
++        assert decl2 is not None and int(decl2["id"]) != int(decl1["id"])
++        result = db_decl.confirm(conn, [decl2["id"]], user_id=1)
++        assert result["confirmed"] == 1
++
++
++def test_void_after_paid_writes_reversal_not_delete(client):
++    imei = _make_store(client, "860000000000008")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000008")
++        decl = db_decl.deal_decl(conn, deal_id)
++        db_decl.confirm(conn, [decl["id"]], user_id=1)
++        adv = conn.execute("SELECT id FROM advance_posts WHERE source='imei'").fetchone()
++        db.set_advance_paid(conn, [adv["id"]], paid=True, user_id=1)
++        before = conn.execute("SELECT COUNT(*) FROM advance_posts").fetchone()[0]
++        db_decl.void_decl(conn, db_decl.deal_decl(conn, deal_id) or decl, reason="作废", user_id=1)
++        after = conn.execute("SELECT COUNT(*) FROM advance_posts").fetchone()[0]
++        assert after == before + 1  # 原行保留 + 一条负数冲账
++        rev = conn.execute(
++            "SELECT rebate FROM advance_posts WHERE ext_id LIKE '%:R' ORDER BY id DESC LIMIT 1"
++        ).fetchone()
++        assert rev["rebate"] == -10000
++
++
++def test_deal_switch_imei_voids_old(client):
++    imei_a = "860000000000010"
++    imei_b = "860000000000011"
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row(imei_a), _stock_row(imei_b))
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei_a, phone="15500000010")
++        assert db_decl.deal_decl(conn, deal_id)["imei"] == imei_a
++        _deal(conn, store_id=sid, imei=imei_b, phone="15500000010")
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert decl["imei"] == imei_b
++        old = conn.execute("SELECT state FROM imei_decl WHERE imei=?", (imei_a,)).fetchone()
++        assert old["state"] == db_decl.DECL_VOID
++        assert any(r["imei"] == imei_a for r in db_imei.pool_rows(conn))
++
++
++def test_deal_unclosed_voids_decl(client):
++    imei = _make_store(client, "860000000000012")
++    sid = _store_id()
++    with db.get_db() as conn:
++        _deal(conn, store_id=sid, imei=imei, phone="15500000012")
++        assert db_decl.summary(conn)["n"] == 1
++        _deal(conn, store_id=sid, imei=imei, phone="15500000012", closed=False)
++        assert db_decl.summary(conn)["n"] == 0
++
++
++def test_delete_deal_voids_decl(client):
++    imei = _make_store(client, "860000000000013")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000013")
++        assert db.delete_deal_post(conn, deal_id, sid, user_id=1)
++        assert db_decl.summary(conn)["n"] == 0
++
++
++def test_second_store_does_not_steal_but_deal_still_saves(client):
++    """串码撞车：触客照常保存，只是不生成垫资（条数是 KPI）。"""
++    imei = _make_store(client, "860000000000014")
++    sid = _store_id()
++    with db.get_db() as conn:
++        beta = conn.execute("SELECT id FROM stores WHERE code='store-beta'").fetchone()["id"]
++        first = _deal(conn, store_id=sid, imei=imei, phone="15500000014")
++        second = _deal(conn, store_id=beta, imei=imei, phone="15500000015")
++        assert second > 0
++        assert db_decl.deal_decl(conn, first) is not None
++        assert db_decl.deal_decl(conn, second) is None
++        n = conn.execute("SELECT COUNT(*) FROM imei_decl").fetchone()[0]
++        assert n == 1
++
++
++def test_report_already_done_creates_pending(client):
++    """自报「已办 + 顺差让利」走同一个出口。"""
++    imei = _make_store(client, "860000000000016")
++    sid = _store_id()
++    with db.get_db() as conn:
++        report_id = db_imei.add_report(
++            conn,
++            imei=imei,
++            store_id=sid,
++            action="已办",
++            biz_type="顺差让利",
++            note="受理单 123",
++            user_id=1,
++        )
++        decl = db_decl.create_from_report(
++            conn, imei=imei, store_id=sid, report_id=report_id, user_id=1
++        )
++        assert decl["created"] is True
++        assert db_decl.summary(conn)["n"] == 1
++        again = db_decl.create_from_report(
++            conn, imei=imei, store_id=sid, report_id=report_id, user_id=1
++        )
++        assert again["created"] is False and again["reason"] == "duplicate"
++
++
++def test_pending_page_admin_only_and_confirm(client, filler_client):
++    imei = _make_store(client, "860000000000018")
++    sid = _store_id()
++    with db.get_db() as conn:
++        _deal(conn, store_id=sid, imei=imei, phone="15500000018")
++    _login(client, "alpha", "123456")
++    assert filler_client.get("/advance/pending").status_code == 302
++    _login(client, "admin", "123456")
++    resp = client.get("/advance/pending")
++    assert resp.status_code == 200
++    assert "让利垫资待核".encode() in resp.data
++    assert imei.encode() in resp.data
++    with db.get_db() as conn:
++        decl_id = conn.execute("SELECT id FROM imei_decl WHERE state=?", (db_decl.DECL_PENDING,)).fetchone()["id"]
++    resp = client.post(
++        "/advance/pending", data={"action": "confirm", "decl_id": [str(decl_id)]}, follow_redirects=True
++    )
++    assert "已确认 1 笔".encode() in resp.data
++    with db.get_db() as conn:
++        assert db.advance_month_totals(conn, [sid], date(2026, 11, 2))[sid]["rebate"] == 100.0
++
++
++def test_bundle_rebate_isolated_and_upper_bound(client):
++    """档位改动只影响之后生成的待核，已生成的是快照。"""
++    imei_a = "860000000000020"
++    imei_b = "860000000000021"
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row(imei_a), _stock_row(imei_b))
++    with db.get_db() as conn:
++        first = _deal(conn, store_id=sid, imei=imei_a, phone="15500000020")
++        db_decl.set_rebate_cents(conn, 20000)
++        second = _deal(conn, store_id=sid, imei=imei_b, phone="15500000021")
++        assert int(db_decl.deal_decl(conn, first)["rebate_cents"]) == 10000
++        assert int(db_decl.deal_decl(conn, second)["rebate_cents"]) == 20000
++        # 非法值回默认，不让脏数据把金额改掉
++        db_decl.set_rebate_cents(conn, -5)
++        assert db_decl.rebate_cents(conn) == db_decl.DEFAULT_REBATE_CENTS
++
++
++def test_imei_auto_rows_are_locked(client):
++    """自动生成的垫资行不许手改，也不在批量撤回里计数。"""
++    imei = _make_store(client, "860000000000022")
++    sid = _store_id()
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei=imei, phone="15500000022")
++        decl = db_decl.deal_decl(conn, deal_id)
++        db_decl.confirm(conn, [decl["id"]], user_id=1)
++        adv = conn.execute("SELECT id FROM advance_posts WHERE source='imei'").fetchone()
++        with pytest.raises(ValueError):
++            db.record_advance(
++                conn,
++                store_id=sid,
++                user_id=1,
++                biz_date=date(2026, 11, 2),
++                rebate=999,
++                advance_id=int(adv["id"]),
++            )
++        with pytest.raises(ValueError):
++            db.delete_advance(conn, int(adv["id"]), sid, user_id=1)

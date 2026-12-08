@@ -1,0 +1,193 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 47f36fb..680759c 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -456,6 +456,9 @@ def pool_picker(
+     为什么只给本店：池子是南通共享池，A 店可以卖 B 店库存的机器，但门店最常卖的
+     还是自己店里那几台；把 900 多台全塞进下拉，手机端没法用。要卖别家的机器，
+     照旧填尾号 6 位（服务端按 IMEI 模糊查，全池都能命中）。
++
++    下拉只给**串码本身**（用户 2026-11-10 拍板）：机型和颜色由页面在选中后回填到
++    「机型」那一栏，串码这一格只放串码，对上机器上的标签最快。
+     """
+     ensure(conn)
+     if not store_name:
+@@ -467,22 +470,14 @@ def pool_picker(
+         WHERE t.seen=1 AND t.status=?
+           AND {no_live_decl_sql()}
+           AND t.own_store=?
+-        ORDER BY t.model, t.imei
++        ORDER BY t.imei
+         LIMIT ?
+         """,
+         (STATUS_STOCK, store_name, int(limit)),
+     ).fetchall()
+     out: List[Dict[str, Any]] = []
+     for row in rows:
+-        imei = str(row["imei"])
+-        out.append(
+-            {
+-                "imei": imei,
+-                "model": str(row["model"] or ""),
+-                # 下拉里给「尾号 · 机型」，店员按机器上的尾号就能对上
+-                "label": f"{imei[-6:]} · {row['model'] or '未登记机型'}",
+-            }
+-        )
++        out.append({"imei": str(row["imei"]), "model": str(row["model"] or "")})
+     return out
+ 
+ 
+diff --git a/app/templates/deal.html b/app/templates/deal.html
+index 201b93f..72a6cb4 100644
+--- a/app/templates/deal.html
++++ b/app/templates/deal.html
+@@ -43,10 +43,10 @@
+       <p>
+         <label>顺差串码<small class="muted">（可空）</small></label>
+         {% if imei_options %}
+-        <select name="imei_pick" title="选本店在库的顺差机；也可以在下面填尾号搜全池">
+-          <option value="">— 不关联 / 手填尾号 —</option>
++        <select name="imei_pick" id="imeiPick" title="选本店在库的顺差机；也可以在下面填尾号搜全池">
++          <option value="" data-model="">— 不关联 / 手填尾号 —</option>
+           {% for o in imei_options %}
+-          <option value="{{ o.imei }}" {% if form.imei == o.imei %}selected{% endif %}>{{ o.label }}</option>
++          <option value="{{ o.imei }}" data-model="{{ o.model }}" {% if form.imei == o.imei %}selected{% endif %}>{{ o.imei }}</option>
+           {% endfor %}
+         </select>
+         <span class="muted">本店库存里还有 {{ imei_options|length }} 台在库顺差机</span>
+@@ -135,5 +135,24 @@ function copyDeal() {
+ {% if deal_text.strip() %}
+ window.addEventListener('DOMContentLoaded', copyDeal);
+ {% endif %}
++
++{% if editable %}
++// 选中串码 → 机型和颜色回填到「机型」那一栏（串码这一格只放串码本身）
++// 手填串码的情况由服务端在保存时补机型，这里只管下拉选中。
++(function () {
++  var pick = document.getElementById('imeiPick');
++  if (!pick) { return; }
++  var form = pick.form;
++  if (!form) { return; }
++  var modelInput = form.querySelector('input[name=model]');
++  pick.addEventListener('change', function () {
++    var opt = pick.options[pick.selectedIndex];
++    var model = (opt && opt.getAttribute('data-model')) || '';
++    if (modelInput && model) {
++      modelInput.value = model;
++    }
++  });
++})();
++{% endif %}
+ </script>
+ {% endblock %}
+diff --git a/app/views_daily.py b/app/views_daily.py
+index 3ac8d36..7716cf4 100644
+--- a/app/views_daily.py
++++ b/app/views_daily.py
+@@ -297,6 +297,10 @@ def register_daily(app) -> None:
+                 # 成交时填了串码：只认池子里还在的那台（尾号 6 位也认）。
+                 # 池子里没有就不记垫资，但触客照常保存——条数是 KPI，不能因为串码丢记录。
+                 raw_imei = (values.get("imei") or "").strip()
++                # 下拉选的（没手填串码）→ 机型和颜色一律按串码台账回填到「机型」那栏
++                picked_from_list = bool(
++                    (request.form.get("imei_pick") or "").strip() and not raw_imei
++                )
+                 if raw_imei:
+                     found = db_imei.find_stock_imei(conn, raw_imei)
+                     if found is None:
+@@ -308,7 +312,7 @@ def register_daily(app) -> None:
+                         values["imei"] = ""
+                     else:
+                         values["imei"] = found["imei"]
+-                        if not values["model"].strip():
++                        if picked_from_list or not values["model"].strip():
+                             values["model"] = str(found["model"] or "")
+                         values["imei_model"] = str(found["model"] or "")
+                 text = deal.render_deal(
+diff --git a/docs/changelog.md b/docs/changelog.md
+index affe613..f4eb20c 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,12 @@
+ ---
+ 
+ ## 2026-11-10
++- 触客选串码 V0.4.04（下拉只显示串码，机型颜色回填到「机型」）：
++  - 下拉选项文字改成**只有串码本身**，不再拼「尾号 · 机型 SKU」（用户 2026-11-10 拍板：串码那格只放串码，对机器上的标签最快）
++  - 选中一台后，机型和颜色**自动回填到「机型」那一栏**；门店不用再手打机型
++  - 手填尾号/完整串码时，保存时服务端也按串码台账补机型（同一口径）
++  - 下拉顺序按串码排（原来按机型排，现在只看串码，按串码排更好找）
++
+ - 触客选串码 V0.4.03（库存顺差机导入 + 触客页直接选）：
+   - 库存串码明细（`库存串码明细报表_*.xlsx`，只取「市=南通市 且 串码标签=移动顺差」）可以导进池子：走库存模式，按库存登记门店归集，**泰州不收**
+   - 触客页「顺差串码」从「只能手填尾号」变成**下拉直接选**：列出**本店库存登记的在库顺差机**，显示「尾号 6 位 · 机型」；选中一台就不用手打串码
+diff --git a/tests/test_decl.py b/tests/test_decl.py
+index 810406f..cdb7628 100644
+--- a/tests/test_decl.py
++++ b/tests/test_decl.py
+@@ -344,7 +344,9 @@ def test_deal_picker_lists_only_own_stock(client):
+         )
+         opts = db_imei.pool_picker(conn, own)
+         assert {o["imei"] for o in opts} == {"861000000000001", "861000000000002"}
+-        assert all(o["label"].startswith(o["imei"][-6:]) for o in opts)
++        # 下拉只给串码本身，不带机型（机型由页面回填到「机型」栏）
++        assert "label" not in opts[0]
++        assert opts[0]["model"]
+     page = client.get("/deal").get_data(as_text=True)
+     assert "本店库存里还有 2 台在库顺差机" in page
+     assert "861000000000001" in page
+@@ -413,3 +415,54 @@ def test_deal_picker_hand_tail_wins_when_both_given(client):
+     with db.get_db() as conn:
+         decl = conn.execute("SELECT imei FROM imei_decl").fetchone()
+         assert decl["imei"] == "861000000000022"
++
++
++def test_deal_picker_option_text_is_imei_only(client):
++    """下拉选项文字只有串码本身（用户 2026-11-10 拍板），机型颜色走「机型」那栏。"""
++    own = "示例市甲街vivo体验店"
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"861000000000031,{own},S60元气版全网通(12+256G) 星星海,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++    page = client.get("/deal").get_data(as_text=True)
++    assert '<option value="861000000000031"' in page
++    assert ">861000000000031</option>" in page  # 选项文字就是串码
++    assert "星星海</option>" not in page  # 机型不塞进选项
++    assert 'data-model="S60元气版全网通(12+256G) 星星海"' in page  # 但带给前端回填
++
++
++def test_deal_picker_writes_model_when_picked(client):
++    """下拉选中保存时，机型按串码台账回填（即使门店没填机型）。"""
++    own = "示例市甲街vivo体验店"
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"861000000000041,{own},Y600 Pro全网通(12+512G) 浮光金,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++    resp = client.post(
++        "/deal",
++        data={
++            "store_id": _store_id(),
++            "phone": "15500000097",
++            "closed": "1",
++            "imei_pick": "861000000000041",
++            "note": "客户直接要这台",
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    with db.get_db() as conn:
++        row = conn.execute("SELECT model, imei FROM deal_posts ORDER BY id DESC LIMIT 1").fetchone()
++        assert row["model"] == "Y600 Pro全网通(12+512G) 浮光金"
++        assert row["imei"] == "861000000000041"

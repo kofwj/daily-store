@@ -1,0 +1,929 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index d88dd1c..8f35055 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -215,6 +215,11 @@ REVIEW_DAYS = 30
+ # 存量才标「宽限已过」。改期改这里或环境变量 STORE_DAILY_IMEI_GRACE_END，别写死在模板。
+ IMEI_GRACE_END = os.environ.get("STORE_DAILY_IMEI_GRACE_END", "2026-11-16")
+ 
++# 管理员手动结转（V0.3.69）：只往 imei_carry_log 追加审计快照，
++# **不改** imei_todo 的 state / seen / remain_days / rule_ver，也不删行；
++# 结转后 grace 谓词排除该行（门店仍可补报）；撤销 = 再追加一条「撤销」，历史不删。
++CARRY_ACTIONS = ("结转", "撤销")
++
+ _USER_ALIAS = {
+     "异地异网": USER_REMOTE,
+     "异网": USER_REMOTE,
+@@ -312,6 +317,31 @@ _SCHEMA_STMTS = (
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_imei_mark_log_imei ON imei_mark_log(imei, id DESC)",
+     "CREATE INDEX IF NOT EXISTS idx_imei_mark_log_store ON imei_mark_log(store_id, id DESC)",
++    """
++    CREATE TABLE IF NOT EXISTS imei_carry_log (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        imei TEXT NOT NULL,
++        store_id INTEGER,
++        user_id INTEGER,
++        action TEXT NOT NULL,
++        store_name TEXT NOT NULL DEFAULT '',
++        model TEXT NOT NULL DEFAULT '',
++        sold_day TEXT NOT NULL DEFAULT '',
++        remain_days INTEGER NOT NULL DEFAULT 0,
++        state TEXT NOT NULL DEFAULT '',
++        user_type TEXT NOT NULL DEFAULT '',
++        manual_activated_at TEXT NOT NULL DEFAULT '',
++        data_flag TEXT NOT NULL DEFAULT '',
++        rule_ver INTEGER NOT NULL DEFAULT 1,
++        seen INTEGER NOT NULL DEFAULT 1,
++        asof TEXT NOT NULL DEFAULT '',
++        report_action TEXT NOT NULL DEFAULT '',
++        note TEXT NOT NULL DEFAULT '',
++        created_at TEXT NOT NULL
++    )
++    """,
++    "CREATE INDEX IF NOT EXISTS idx_imei_carry_log_imei ON imei_carry_log(imei, id DESC)",
++    "CREATE INDEX IF NOT EXISTS idx_imei_carry_log_store ON imei_carry_log(store_id, id DESC)",
+ )
+ 
+ # ensure() 的快速路径要认全这些对象；新增审计表时同步加进来，否则老库会漏建。
+@@ -325,6 +355,9 @@ _SCHEMA_OBJECTS = (
+     "idx_imei_reports_store",
+     "idx_imei_mark_log_imei",
+     "idx_imei_mark_log_store",
++    "imei_carry_log",
++    "idx_imei_carry_log_imei",
++    "idx_imei_carry_log_store",
+ )
+ 
+ # 老库上补列（表是懒建的，之前跑过的库没有这些列）
+@@ -729,13 +762,19 @@ def todo_rows(
+         SELECT t.*, s.name AS store_name, s.short_name AS store_short,
+                r.action AS report_action, r.biz_type AS report_biz_type,
+                r.note AS report_note, r.photo AS report_photo,
+-               r.created_at AS report_at, u.display_name AS reporter
++               r.created_at AS report_at, u.display_name AS reporter,
++               c.action AS carry_action, c.created_at AS carried_at,
++               cu.display_name AS carrier
+         FROM imei_todo t
+         LEFT JOIN stores s ON s.id = t.store_id
+         LEFT JOIN imei_reports r ON r.id = (
+             SELECT MAX(id) FROM imei_reports WHERE imei = t.imei
+         )
+         LEFT JOIN users u ON u.id = r.user_id
++        LEFT JOIN imei_carry_log c ON c.id = (
++            SELECT MAX(id) FROM imei_carry_log WHERE imei = t.imei
++        )
++        LEFT JOIN users cu ON cu.id = c.user_id
+         WHERE {' AND '.join(where)}
+         ORDER BY (t.store_id IS NULL), t.store_id, t.remain_days, t.imei
+         """,
+@@ -768,6 +807,8 @@ def enrich(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+             and row["sold_days"] > REVIEW_DAYS
+         )
+         # 软失效/宽限已过（计算谓词，零迁移）：页面 chip 与 carryover scope=grace 同源
++        # 管理员手动结转过的行不再算「宽限已过」（grace 谓词排除，见 is_grace_row）
++        row["carried"] = str(row.get("carry_action") or "") == CARRY_ACTIONS[0]
+         row["in_grace"] = is_grace_row(row, today)
+     rows.sort(
+         key=lambda r: (
+@@ -786,6 +827,15 @@ def grace_day() -> Optional[date]:
+     return _parse_day(IMEI_GRACE_END)
+ 
+ 
++def grace_label() -> str:
++    """宽限截止日的短标签（如 11-16），给页面/模板用；不把日期写死在模板里。
++
++    跟着 `IMEI_GRACE_END` 一起走；解析不出来就原样返回环境变量值，不报错、不瞎猜。
++    """
++    day = grace_day()
++    return f"{day.month:02d}-{day.day:02d}" if day else IMEI_GRACE_END
++
++
+ def grace_active(today: Optional[date] = None) -> bool:
+     """今天是否已过 11-16 宽限（软失效/grace 的时间门）。11-16 当天 00:00 起生效。"""
+     today = today or today_local()
+@@ -802,12 +852,15 @@ def is_grace_row(row: Dict[str, Any], today: Optional[date] = None) -> bool:
+     - seen=1（还在最新清单）；
+     - 未办（清单状态不是已办/已退货，且最新自报不是已办/已退货）；
+     - 非异地异网；
+-    - 不在 7 天激活窗口（无激活日，或激活日距今超过 ACT_WINDOW_DAYS 天）。
++    - 不在 7 天激活窗口（无激活日，或激活日距今超过 ACT_WINDOW_DAYS 天）；
++    - **未被管理员手动结转**（V0.3.69：结转后退出 grace，但门店仍可补报）。
+ 
+     软失效只标提示、不改 state/seen/remain_days；截止后仍允许补报 已办/已退货/待核。
+     """
+     if not grace_active(today):
+         return False
++    if str(row.get("carry_action") or "") == CARRY_ACTIONS[0]:
++        return False
+     try:
+         rule_ver = int(row.get("rule_ver") or 1)
+     except (TypeError, ValueError):
+@@ -856,11 +909,12 @@ def carryover_rows(
+     生产上 91 行都是 rule_ver=1，其中 13 行已不在最新清单（`seen=0`），
+     这里一并列出并标出来，否则清单只有 78 台，对不上「91 台」。
+ 
+-    `scope` 三个口径（只认这三值，其他当 all）：
++    `scope` 四个口径（只认这四值，其他当 all）：
+     - all：rule_ver=1 全部（含 seen=0 的老行）；
+     - lost：`seen=0`（最新清单已没有）；
+     - grace：软失效范围 = `is_grace_row`（过 11-16 宽限、seen=1、未办、非异地异网、
+-      不在 7 天激活窗口），与 §7 软失效谓词同源，不另写一套 SQL。
++      不在 7 天激活窗口、未被手动结转），与 §7 软失效谓词同源，不另写一套 SQL；
++    - carried：管理员已手动结转（最新一条结转审计是「结转」），可逐行/批量撤销。
+     """
+     rows = todo_rows(
+         conn,
+@@ -872,11 +926,14 @@ def carryover_rows(
+     )
+     for row in rows:
+         row["in_latest"] = bool(row.get("seen"))
++        row["carried"] = str(row.get("carry_action") or "") == CARRY_ACTIONS[0]
+         row["in_grace"] = is_grace_row(row)
+     if scope == "lost":
+         rows = [r for r in rows if not r["in_latest"]]
+     elif scope == "grace":
+         rows = [r for r in rows if r["in_grace"]]
++    elif scope == "carried":
++        rows = [r for r in rows if r["carried"]]
+     rows.sort(
+         key=lambda r: (
+             r.get("store_id") is None,
+@@ -887,6 +944,150 @@ def carryover_rows(
+     return rows
+ 
+ 
++def _carry_snapshot(row: Dict[str, Any]) -> Tuple[Any, ...]:
++    """结转审计要存的快照列（IMEI/门店/机型/剩余/标记状态…），顺序跟 INSERT 对齐。"""
++    return (
++        row["imei"],
++        row.get("store_id"),
++        _text(row.get("store_name") or row.get("dispatch_store") or "", 60),
++        _text(row.get("model") or "", 80),
++        row.get("sold_day") or "",
++        int(row.get("remain_days") or 0),
++        row.get("state") or "",
++        row.get("user_type") or "",
++        row.get("manual_activated_at") or "",
++        row.get("data_flag") or "",
++        int(row.get("rule_ver") or 1),
++        int(row.get("seen") or 0),
++        row.get("asof") or "",
++        row.get("report_action") or "",
++    )
++
++
++_CARRY_INSERT = """
++    INSERT INTO imei_carry_log(
++        imei, store_id, store_name, model, sold_day, remain_days,
++        state, user_type, manual_activated_at, data_flag, rule_ver, seen, asof,
++        report_action, action, user_id, note, created_at
++    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++"""
++
++
++def carry_over(
++    conn: sqlite3.Connection,
++    imeis: Sequence[str],
++    *,
++    store_ids: Sequence[int] = (),
++    include_unmapped: bool = False,
++    is_admin: bool = False,
++    user_id: Optional[int] = None,
++    note: str = "",
++) -> Dict[str, Any]:
++    """管理员手动结转（V0.3.69）：把这批「宽限已过」的存量写一份快照到 imei_carry_log。
++
++    - 仅 admin；**只结当前还在 grace 范围里的行**，别的行（已办/已退货/异地异网/
++      未过宽限/已经结转）一律跳过并在返回里报数，不报错中断整批；
++    - 不删行、不改 `state` / `seen` / `remain_days` / `rule_ver`，也不动 `updated_at`：
++      结转只是管理员这边的账，门店那边照旧看得见、照旧能补报；
++    - 结转后 grace 谓词排除该行（`is_grace_row` 看最新一条审计）；撤销见 `undo_carry`。
++
++    返回 `{carried, skipped, now}`：真正写进去的台数 / 被跳过的台数 / 结转时间。
++    """
++    if not is_admin:
++        raise PermissionError("forbidden")
++    ensure(conn)
++    wanted = [str(i).strip() for i in imeis if str(i).strip()]
++    if not wanted:
++        raise ValueError("没有选中要结转的机器")
++    grace_rows = carryover_rows(
++        conn, store_ids, include_unmapped=include_unmapped, scope="grace"
++    )
++    by_imei = {r["imei"]: r for r in grace_rows}
++    hit = [by_imei[i] for i in dict.fromkeys(wanted) if i in by_imei]
++    if not hit:
++        raise ValueError(
++            "选中的机器都不在「宽限已过」范围里（未过宽限 / 已办理 / 异地异网 / 已结转），没有可结转的"
++        )
++    begin_immediate(conn)
++    now = _now()
++    for row in hit:
++        conn.execute(
++            _CARRY_INSERT,
++            (*_carry_snapshot(row), CARRY_ACTIONS[0], user_id, _text(note, 200), now),
++        )
++    return {"carried": len(hit), "skipped": len(wanted) - len(hit), "now": now}
++
++
++def undo_carry(
++    conn: sqlite3.Connection,
++    imeis: Sequence[str],
++    *,
++    store_ids: Sequence[int] = (),
++    include_unmapped: bool = False,
++    is_admin: bool = False,
++    user_id: Optional[int] = None,
++    note: str = "",
++) -> Dict[str, Any]:
++    """撤销结转（仅 admin）：再追加一条「撤销」审计，历史不删、`imei_todo` 不动。
++
++    撤销后这行如果仍满足软失效条件，会重新回到 grace 范围（门店又能看到「宽限已过」）。
++    只认当前确实处于「已结转」状态的行。
++    """
++    if not is_admin:
++        raise PermissionError("forbidden")
++    ensure(conn)
++    wanted = [str(i).strip() for i in imeis if str(i).strip()]
++    if not wanted:
++        raise ValueError("没有选中要撤销的机器")
++    carried = carryover_rows(
++        conn, store_ids, include_unmapped=include_unmapped, scope="carried"
++    )
++    by_imei = {r["imei"]: r for r in carried}
++    hit = [by_imei[i] for i in dict.fromkeys(wanted) if i in by_imei]
++    if not hit:
++        raise ValueError("选中的机器不是已结转状态（可能已经撤销），没有可撤销的")
++    begin_immediate(conn)
++    now = _now()
++    for row in hit:
++        conn.execute(
++            _CARRY_INSERT,
++            (*_carry_snapshot(row), CARRY_ACTIONS[1], user_id, _text(note, 200), now),
++        )
++    return {"undone": len(hit), "skipped": len(wanted) - len(hit), "now": now}
++
++
++def carry_log_rows(
++    conn: sqlite3.Connection,
++    store_ids: Sequence[int],
++    *,
++    include_unmapped: bool = False,
++    limit: int = 200,
++) -> List[Dict[str, Any]]:
++    """结转审计留痕（最近在前）：谁、什么时候、结转还是撤销、当时那行的快照。"""
++    ensure(conn)
++    ids = [int(s) for s in store_ids]
++    if not ids:
++        return []
++    clause, raw_params = _store_in("l.store_id", ids)
++    where = f"({clause} OR l.store_id IS NULL)" if include_unmapped else clause
++    limit = max(1, min(int(limit), 1000))
++    rows = conn.execute(
++        f"""
++        SELECT l.*, s.short_name AS store_short, s.name AS db_store_name,
++               COALESCE(u.display_name, u.username, '') AS actor,
++               COALESCE(u.role, '') AS actor_role
++        FROM imei_carry_log l
++        LEFT JOIN stores s ON s.id = l.store_id
++        LEFT JOIN users u ON u.id = l.user_id
++        WHERE {where}
++        ORDER BY l.id DESC
++        LIMIT ?
++        """,
++        [*raw_params, limit],
++    )
++    return [dict(row) for row in rows]
++
++
+ def marked_rows(
+     conn: sqlite3.Connection,
+     store_ids: Sequence[int],
+diff --git a/app/templates/imei.html b/app/templates/imei.html
+index 74e7c4e..9ec0494 100644
+--- a/app/templates/imei.html
++++ b/app/templates/imei.html
+@@ -37,7 +37,7 @@
+           {% endif %}
+         </td>
+         <td>{{ row.state }}{% if row.strength and row.strength != '无' %}<div class="muted">{{ row.strength }}</div>{% endif %}
+-          {% if row.in_grace %}<div><span class="chip">宽限已过（11-16）</span></div>{% endif %}
++          {% if row.in_grace %}<div><span class="chip">宽限已过（{{ grace_label }}）</span></div>{% endif %}
+           {% if row.act_state %}<div><span class="chip">{{ row.user_type }}{% if row.act_state == '待激活' %}·待激活{% else %}·已激活 {{ row.manual_activated_at[5:] }}{% endif %}</span></div>{% endif %}
+           {% if row.data_flag %}<div><span class="chip">{{ row.data_flag }}</span></div>{% endif %}
+         </td>
+@@ -123,7 +123,7 @@
+     <h1>串码待办</h1>
+     <p class="muted">
+       顺差机器办没办移动合约{% if cards.asof %} · 清单截至 {{ cards.asof }}{% endif %}
+-      · 存量宽限至 11-16（剩余天数不随日期递减）
++      · 存量宽限至 {{ grace_label }}（剩余天数不随日期递减）
+       {% if scope.active %} · {{ scope.label }}{% endif %}
+     </p>
+   </div>
+@@ -181,7 +181,7 @@
+   —— 标过异网 / 点过已激活的机器，可逐行撤销，每次动作都有留痕。
+ </p>
+ <p class="muted">
+-  <a href="{{ url_for('imei_carryover') }}">11-16 存量结转清单{% if carryover_n %}（{{ carryover_n }} 台）{% endif %}</a>
++  <a href="{{ url_for('imei_carryover') }}">{{ grace_label }} 存量结转清单{% if carryover_n %}（{{ carryover_n }} 台）{% endif %}</a>
+   · <a href="{{ url_for('imei_export_carryover') }}">导出 CSV</a>
+   —— 2026-11-09 前导入的存量（rule_ver=1），含清单剩余天数和截至日；不在最新清单的机器也在这里（标「不在最新清单」）。
+ </p>
+diff --git a/app/templates/imei_carryover.html b/app/templates/imei_carryover.html
+index 31dd1e6..fe6fec4 100644
+--- a/app/templates/imei_carryover.html
++++ b/app/templates/imei_carryover.html
+@@ -1,12 +1,12 @@
+ {% extends "base.html" %}
+-{% block title %}11-16 存量结转清单 · 串码待办{% endblock %}
++{% block title %}{{ grace_label }} 存量结转清单 · 串码待办{% endblock %}
+ {% block body_class %}imei-page{% endblock %}
+ {% block body %}
+ <div class="page-head">
+   <div class="page-title">
+-    <h1>11-16 存量结转清单</h1>
++    <h1>{{ grace_label }} 存量结转清单</h1>
+     <p class="muted">
+-      2026-11-09 前导入的存量（<code>rule_ver=1</code>）· {{ counts.all }} 台 · 宽限至 11-16 · 截至 {{ today_iso }}
++      2026-11-09 前导入的存量（<code>rule_ver=1</code>）· {{ counts.all }} 台 · 宽限至 {{ grace_label }} · 截至 {{ today_iso }}
+       {% if scope.active %} · {{ scope.label }}{% endif %}
+     </p>
+   </div>
+@@ -20,15 +20,17 @@
+   <a class="tab{{ ' active' if active_scope == 'all' }}" href="{{ url_for('imei_carryover', scope='all') }}">全部（{{ counts.all }}）</a>
+   <a class="tab{{ ' active' if active_scope == 'lost' }}" href="{{ url_for('imei_carryover', scope='lost') }}">不在最新清单（{{ counts.lost }}）</a>
+   <a class="tab{{ ' active' if active_scope == 'grace' }}" href="{{ url_for('imei_carryover', scope='grace') }}">宽限已过（{{ counts.grace }}）</a>
++  <a class="tab{{ ' active' if active_scope == 'carried' }}" href="{{ url_for('imei_carryover', scope='carried') }}">已结转（{{ counts.carried }}）</a>
+ </div>
+ 
+-<div class="flash-inline">
+-  这张表列全部 <strong>rule_ver=1</strong> 的存量（含最新清单里已经没有的存量，标「不在最新清单」），
+-  剩余天数仍用清单里的 <code>remain_days</code>，<strong>不按今天重算</strong>。
+-  存量统一按 <strong>11-16 宽限</strong>看：从今天到 11-16 天数冻住、不随日期递减，
+-  所以不会自己跳成逾期。导出 CSV 后逐店核对；要改清单状态 / 剩余天数，走原来的重导
+-  （重导不会把 rule_ver 从 1 升到 2）。
+-</div>
++{% if active_scope in ('grace', 'carried') and (counts.grace or counts.carried) %}
++{# 管理员手动结转：只写审计快照，不改清单状态/剩余天数；门店仍可补报；可撤销 #}
++<form method="post" action="{{ url_for('imei_carryover_mark') }}" id="carryForm">
++  <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
++  <input type="hidden" name="mode" value="{{ 'undo' if active_scope == 'carried' else 'carry' }}">
++  <input type="hidden" name="scope" value="{{ active_scope }}">
++  <input type="hidden" name="back" value="{{ request.full_path }}">
++{% endif %}
+ 
+ {% if rows %}
+ <div class="card">
+@@ -36,6 +38,7 @@
+     <table class="data report-grid">
+       <thead>
+         <tr>
++          {% if active_scope in ('grace', 'carried') %}<th class="pick"><input type="checkbox" id="pickAll" aria-label="全选本页" title="全选本页"></th>{% endif %}
+           <th>门店</th>
+           <th>机型</th>
+           <th>串码</th>
+@@ -47,6 +50,7 @@
+           <th>标记</th>
+           <th>数据标记</th>
+           <th>门店自报</th>
++          <th>结转</th>
+           <th>清单截至</th>
+           <th>最新清单</th>
+         </tr>
+@@ -54,6 +58,9 @@
+       <tbody>
+         {% for row in rows %}
+         <tr>
++          {% if active_scope in ('grace', 'carried') %}
++          <td class="pick"><input type="checkbox" class="js-pick" name="imei" value="{{ row.imei }}" aria-label="选中 {{ row.imei }}"></td>
++          {% endif %}
+           <td>{{ row.store_short or row.store_name or row.dispatch_store or '待建店' }}</td>
+           <td>{{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}</td>
+           <td class="num">{{ row.imei }}</td>
+@@ -80,6 +87,21 @@
+               <span class="muted">未报</span>
+             {% endif %}
+           </td>
++          <td>
++            {% if row.carried %}
++              <span class="chip">已结转</span>
++              <div class="muted">{{ row.carrier or '管理员' }} · {{ (row.carried_at or '')[:16] }}</div>
++              {% if active_scope == 'carried' %}
++                <button class="btn ghost small" type="submit" name="imei_one" value="{{ row.imei }}"
++                        title="撤销这台结转，回到「宽限已过」">撤销</button>
++              {% endif %}
++            {% elif active_scope == 'grace' %}
++              <button class="btn ghost small" type="submit" name="imei_one" value="{{ row.imei }}"
++                      title="这台转管理员线下跟进，门店仍可补报">结转</button>
++            {% else %}
++              <span class="muted">—</span>
++            {% endif %}
++          </td>
+           <td class="num">{{ (row.asof or '')[:10] }}</td>
+           <td>
+             {% if row.in_latest %}<span class="muted">在</span>
+@@ -92,6 +114,92 @@
+   </div>
+ </div>
+ {% else %}
+-<p class="muted">没有 rule_ver=1 的存量机器。</p>
++<p class="muted">
++  {% if active_scope == 'carried' %}还没有结转过的机器。
++  {% elif active_scope == 'grace' %}没有宽限已过的机器（{{ grace_label }} 前为 0 是对的）。
++  {% elif active_scope == 'lost' %}最新清单没有丢机器。
++  {% else %}没有 rule_ver=1 的存量机器。{% endif %}
++</p>
++{% endif %}
++
++{% if active_scope in ('grace', 'carried') and (counts.grace or counts.carried) %}
++  {% if active_scope == 'grace' %}
++  <div class="page-filters carry-actions">
++    <button class="btn" type="submit" id="btnCarryPicked" disabled>结转选中（<span id="pickedN">0</span> 台）</button>
++    <button class="btn ghost" type="submit" name="batch" value="1"
++            onclick="return confirm('把当前筛选范围里 {{ counts.grace }} 台「宽限已过」全部结转？只写审计快照，门店仍可补报，可撤销。')">全部结转（{{ counts.grace }} 台）</button>
++    <span class="muted">结转只记管理员这边的账：不删行、不改清单状态/剩余天数，门店照旧看得见、能补报；点错了在「已结转」里撤销。</span>
++  </div>
++  {% elif active_scope == 'carried' %}
++  <div class="page-filters carry-actions">
++    <button class="btn" type="submit" id="btnCarryPicked" disabled>撤销选中（<span id="pickedN">0</span> 台）</button>
++    <button class="btn ghost" type="submit" name="batch" value="1"
++            onclick="return confirm('撤销当前筛选范围里 {{ counts.carried }} 台结转？撤销后它们会回到「宽限已过」。')">全部撤销（{{ counts.carried }} 台）</button>
++    <span class="muted">撤销只追加一条审计，历史不删；清单行的状态/剩余天数从来没被改过。</span>
++  </div>
++  {% endif %}
++</form>
++{% endif %}
++
++<div class="flash-inline">
++  这张表列全部 <strong>rule_ver=1</strong> 的存量（含最新清单里已经没有的存量，标「不在最新清单」），
++  剩余天数仍用清单里的 <code>remain_days</code>，<strong>不按今天重算</strong>。
++  存量统一按 <strong>{{ grace_label }} 宽限</strong>看：从今天到 {{ grace_label }} 天数冻住、不随日期递减，
++  所以不会自己跳成逾期。导出 CSV 后逐店核对；要改清单状态 / 剩余天数，走原来的重导
++  （重导不会把 rule_ver 从 1 升到 2）。
++</div>
++
++{% if logs %}
++<div class="card">
++  <h2 class="card-title">结转审计（最近 {{ logs|length }} 条）</h2>
++  <div class="report-table-scroll">
++    <table class="data report-grid">
++      <thead>
++        <tr><th>时间</th><th>动作</th><th>门店</th><th>串码</th><th>机型</th><th>清单状态</th><th>剩余</th><th>操作人</th><th>备注</th></tr>
++      </thead>
++      <tbody>
++        {% for log in logs %}
++        <tr>
++          <td class="num">{{ (log.created_at or '')[:16] }}</td>
++          <td>{% if log.action == '结转' %}<span class="chip">结转</span>{% else %}<span class="chip">撤销</span>{% endif %}</td>
++          <td>{{ log.store_short or log.store_name or '待建店' }}</td>
++          <td class="num">{{ log.imei }}</td>
++          <td>{{ log.model or '—' }}</td>
++          <td>{{ log.state or '—' }}</td>
++          <td class="num">{{ log.remain_days }} 天</td>
++          <td>{{ log.actor or '—' }}</td>
++          <td>{{ log.note or '—' }}</td>
++        </tr>
++        {% endfor %}
++      </tbody>
++    </table>
++  </div>
++</div>
++{% endif %}
++
++{% if active_scope in ('grace', 'carried') %}
++<script>
++(function () {
++  var form = document.getElementById('carryForm');
++  if (!form) return;
++  var all = document.getElementById('pickAll');
++  var btn = document.getElementById('btnCarryPicked');
++  var cnt = document.getElementById('pickedN');
++  var boxes = function () { return Array.prototype.slice.call(form.querySelectorAll('input.js-pick')); };
++  function sync() {
++    var n = boxes().filter(function (b) { return b.checked; }).length;
++    if (cnt) cnt.textContent = String(n);
++    if (btn) btn.disabled = n === 0;
++  }
++  if (all) all.addEventListener('change', function () {
++    boxes().forEach(function (b) { b.checked = all.checked; });
++    sync();
++  });
++  form.addEventListener('change', function (e) {
++    if (e.target && e.target.classList && e.target.classList.contains('js-pick')) sync();
++  });
++  sync();
++})();
++</script>
+ {% endif %}
+ {% endblock %}
+diff --git a/app/views_imei.py b/app/views_imei.py
+index 786061c..1ada305 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -59,8 +59,8 @@ def _looks_like_image(data: bytes) -> bool:
+ 
+ 
+ def _carryover_scope(value: str) -> str:
+-    """carryover 页/CSV 的 scope 参数：只认 all/lost/grace，其他值一律当 all。"""
+-    return value if value in ("all", "lost", "grace") else "all"
++    """carryover 页/CSV 的 scope 参数：只认 all/lost/grace/carried，其他值一律当 all。"""
++    return value if value in ("all", "lost", "grace", "carried") else "all"
+ 
+ 
+ def _to_rgb(im: Any) -> Any:
+@@ -191,6 +191,7 @@ def register_imei(app) -> None:
+             marked_n=marked_n,
+             today_iso=db.today_local().isoformat(),
+             user_types=db_imei.USER_TYPES,
++            grace_label=db_imei.grace_label(),
+             scope=scope,
+             show=show,
+             can_write=_can_write(g.user["role"]),
+@@ -226,8 +227,9 @@ def register_imei(app) -> None:
+     def imei_carryover():
+         """11-16 存量结转清单：rule_ver=1 的机器 + CSV 导出（仅管理员）。
+ 
+-        支持 `scope=all|lost|grace` 三个 tab：all 全列、lost=seen=0、
+-        grace=软失效范围（与 §7 谓词同源）；tab 计数与行集同源。
++        支持 `scope=all|lost|grace|carried` 四个 tab：all 全列、lost=seen=0、
++        grace=软失效范围（与 §7 谓词同源）、carried=管理员已手动结转；
++        tab 计数与行集同源。
+         """
+         scope_arg = _carryover_scope(request.args.get("scope", "all"))
+         with db.get_db() as conn:
+@@ -242,26 +244,103 @@ def register_imei(app) -> None:
+             rows = db_imei.carryover_rows(
+                 conn, scope["ids"], include_unmapped=include_unmapped, scope=scope_arg
+             )
++            logs = db_imei.carry_log_rows(
++                conn, scope["ids"], include_unmapped=include_unmapped, limit=50
++            )
+         counts = {
+             "all": len(all_rows),
+             "lost": sum(1 for r in all_rows if not r["in_latest"]),
+             "grace": sum(1 for r in all_rows if r["in_grace"]),
++            "carried": sum(1 for r in all_rows if r["carried"]),
+         }
+         return render_template(
+             "imei_carryover.html",
+             rows=rows,
+             counts=counts,
++            logs=logs,
+             active_scope=scope_arg,
+             scope=scope,
++            grace_label=db_imei.grace_label(),
+             today_iso=db.today_local().isoformat(),
+         )
+ 
++    @app.route("/imei/carryover/mark", methods=["POST"])
++    @admin_required
++    def imei_carryover_mark():
++        """管理员手动结转 / 撤销结转（V0.3.69）：逐台或整批。
++
++        - 只写 `imei_carry_log` 审计快照（谁、何时、当时那行的门店/机型/剩余/标记状态），
++          **不删行、不改 state/seen/remain_days/rule_ver**，门店仍可补报；
++        - 逐台：`imei_one` 一次一台；批量：勾选 `imei` 或 `batch=1`（整批按服务端
++          重算的当前范围，不信前端传来的清单）；
++        - 仅 admin（路由级 `@admin_required` + 数据层 `is_admin` 双保险）。
++        """
++        mode = (request.form.get("mode") or "").strip()
++        if mode not in ("carry", "undo"):
++            flash("不认识的结转动作", "error")
++            return redirect(url_for("imei_carryover"))
++        back = request.form.get("back") or url_for("imei_carryover", scope="grace")
++        if not back.startswith("/") or back.startswith("//"):
++            back = url_for("imei_carryover", scope="grace")
++        one = (request.form.get("imei_one") or "").strip()
++        batch = request.form.get("batch") == "1"
++        imeis = [one] if one else [i.strip() for i in request.form.getlist("imei") if i.strip()]
++        with db.get_db() as conn:
++            if not db_imei.user_in_imei_scope(conn, g.user):
++                return Response("forbidden", status=403)
++            stores = accessible_stores(conn)
++            scope = request_scope(stores)
++            include_unmapped = not scope["active"]
++            if batch:
++                target = "grace" if mode == "carry" else "carried"
++                imeis = [
++                    r["imei"]
++                    for r in db_imei.carryover_rows(
++                        conn,
++                        scope["ids"],
++                        include_unmapped=include_unmapped,
++                        scope=target,
++                    )
++                ]
++            try:
++                if mode == "carry":
++                    res = db_imei.carry_over(
++                        conn,
++                        imeis,
++                        store_ids=scope["ids"],
++                        include_unmapped=include_unmapped,
++                        is_admin=True,
++                        user_id=g.user["id"],
++                    )
++                    msg = f"已结转 {res['carried']} 台（门店仍可补报，可在「已结转」撤销）"
++                    if res["skipped"]:
++                        msg += f"；{res['skipped']} 台不在宽限范围，跳过"
++                    flash(msg, "ok")
++                else:
++                    res = db_imei.undo_carry(
++                        conn,
++                        imeis,
++                        store_ids=scope["ids"],
++                        include_unmapped=include_unmapped,
++                        is_admin=True,
++                        user_id=g.user["id"],
++                    )
++                    msg = f"已撤销结转 {res['undone']} 台"
++                    if res["skipped"]:
++                        msg += f"；{res['skipped']} 台不是已结转状态，跳过"
++                    flash(msg, "ok")
++            except PermissionError:
++                return Response("forbidden", status=403)
++            except ValueError as exc:
++                flash(str(exc), "error")
++        return redirect(back)
++
+     @app.route("/imei/export/carryover")
+     @admin_required
+     def imei_export_carryover():
+         """导出 11-16 存量结转清单（UTF-8 BOM，Excel 直接打开）。
+ 
+-        与页面同筛选：`scope` 透传同一 all/lost/grace，行数与页面一致。
++        与页面同筛选：`scope` 透传同一 all/lost/grace/carried，行数与页面一致。
+         """
+         scope_arg = _carryover_scope(request.args.get("scope", "all"))
+         with db.get_db() as conn:
+@@ -294,6 +373,8 @@ def register_imei(app) -> None:
+                 "自报时间",
+                 "清单截至",
+                 "是否在最新清单",
++                "结转时间",
++                "结转人",
+             ]
+         )
+         for row in rows:
+@@ -317,6 +398,8 @@ def register_imei(app) -> None:
+                     (row["report_at"] or "")[:16],
+                     (row["asof"] or "")[:10],
+                     "是" if row["in_latest"] else "否（最新清单已没有）",
++                    (row.get("carried_at") or "")[:16] if row.get("carried") else "",
++                    (row.get("carrier") or "") if row.get("carried") else "",
+                 ]
+             )
+         body = "\ufeff" + out.getvalue()
+diff --git a/docs/changelog.md b/docs/changelog.md
+index 2201027..4438df2 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,13 @@
+ ---
+ 
+ ## 2026-11-09
++- 串码待办 V0.3.69（管理员手动结转 + P2 三处遗留）：
++  - 「11-16 存量结转清单」新增「已结转」tab，管理员可对「宽限已过」的行**逐台或整批结转**：只往新表 `imei_carry_log` 追加一条审计快照（谁、何时、门店/机型/已售/剩余/清单状态/客户类型/数据标记/自报当时的值），**不删行、不改 `state` / `seen` / `remain_days` / `rule_ver`**，也不动 `updated_at`；结转后 `is_grace_row` 排除该行，门店页「宽限已过」chip 随之消失，但门店照旧看得见、照旧能补报
++  - 结转可撤销：`/imei/carryover/mark` 的 `mode=undo`（逐台 `imei_one` / 勾选 `imei` / `batch=1` 整批；整批按服务端重算的当前范围，不信前端清单），撤销只追加一条「撤销」审计，历史不删；撤销后若仍满足软失效条件会回到「宽限已过」
++  - 只有当前 grace 范围的行能结转（异地异网 / 已办 / 未过宽限 / 已结转过一律跳过并报数）；仅 admin（路由 `@admin_required` + 数据层 `is_admin` 双保险）
++  - 结转清单页加「结转」列（结转时间 / 操作人）、底部「结转审计（最近 50 条）」；CSV 多「结转时间 / 结转人」两列，`scope=carried` 也能导出，行数与页面一致
++  - P2 遗留：模板里写死的 `11-16` 全部换成 `db_imei.grace_label()`（改 `IMEI_GRACE_END` / 环境变量即同步，模板不再有日期字面量）；补门店页「宽限已过」chip 断言；修 `V0.3.67_回填演练/rehearse_backfill.py` 的 ruff I001
++- 店员有感：管理员结转过的存量机器不再显示「宽限已过」chip；其余不变，照旧能自报
+ - 串码待办 V0.3.68（P2-1 carryover 视图 + P2-2 11-16 软失效）：
+   - 「11-16 存量结转清单」加三个 tab：全部 / 不在最新清单（`seen=0`）/ 宽限已过（软失效）；tab 计数、页面行集、CSV 行数同源
+   - `/imei/carryover?scope=all|lost|grace` 与 `/imei/export/carryover?scope=` 同筛选；非法 scope 当 all；权限不变，仍管理员专属
+diff --git a/tests/test_imei.py b/tests/test_imei.py
+index 33f97b3..cc43247 100644
+--- a/tests/test_imei.py
++++ b/tests/test_imei.py
+@@ -1982,3 +1982,228 @@ def test_carryover_scope_unknown_falls_back_all(client, monkeypatch):
+     assert page.status_code == 200
+     assert "全部（2）" in html
+     assert "860000000000991" in html and "860000000000992" in html
++
++
++# ---- V0.3.69：管理员手动结转（只写审计快照，不删行、不改清单字段，可撤销）----
++
++
++def _todo_raw(imei):
++    with db.get_db() as conn:
++        row = conn.execute("SELECT * FROM imei_todo WHERE imei=?", (imei,)).fetchone()
++    return dict(row) if row else None
++
++
++def _carry_logs():
++    with db.get_db() as conn:
++        return [dict(r) for r in conn.execute("SELECT * FROM imei_carry_log ORDER BY id")]
++
++
++def _post_carry(client, follow_redirects=False, **data):
++    return client.post("/imei/carryover/mark", data=data, follow_redirects=follow_redirects)
++
++
++def test_carry_single_writes_snapshot_and_keeps_row(client, monkeypatch):
++    """逐台结转：grace 少一台、carried 多一台；imei_todo 关键列一列不动；审计一行带快照。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    imei = _insert_legacy("860000000001001", sold_day="2026-10-31", age_days=7, remain_days=0)
++    sid = [_store_id()]
++    before = _todo_raw(imei)
++    assert before["state"] == "确认未办" and before["seen"] == 1
++
++    resp = _post_carry(client, mode="carry", imei_one=imei, scope="grace")
++    assert resp.status_code == 302
++
++    after = _todo_raw(imei)
++    frozen = ("state", "seen", "remain_days", "rule_ver", "user_type", "asof", "updated_at")
++    assert {k: after[k] for k in frozen} == {k: before[k] for k in frozen}
++
++    with db.get_db() as conn:
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="grace")} == set()
++        carried = db_imei.carryover_rows(conn, sid, scope="carried")
++    assert {r["imei"] for r in carried} == {imei}
++    assert carried[0]["carrier"] and carried[0]["carried_at"]
++
++    logs = _carry_logs()
++    assert len(logs) == 1
++    log = logs[0]
++    assert (log["imei"], log["action"]) == (imei, "结转")
++    assert (log["store_id"], log["state"], log["remain_days"]) == (
++        before["store_id"],
++        before["state"],
++        before["remain_days"],
++    )
++    assert log["rule_ver"] == 1 and log["seen"] == 1 and log["model"] == "Y600 Pro"
++
++    # 门店那边照旧看得见（结转只是管理员这边的账），只是不再标「宽限已过」
++    _login(client, "alpha")
++    page = client.get("/imei").get_data(as_text=True)
++    assert imei in page
++    assert "宽限已过" not in page
++
++
++def test_carry_batch_and_undo(client, monkeypatch):
++    """批量结转当前 grace 范围；撤销一台后它回到「宽限已过」，审计留两条。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    a = _insert_legacy("860000000001011", sold_day="2026-10-31", age_days=7, remain_days=0)
++    b = _insert_legacy("860000000001012", sold_day="2026-10-31", age_days=7, remain_days=0)
++    sid = [_store_id()]
++    with db.get_db() as conn:
++        assert len(db_imei.carryover_rows(conn, sid, scope="grace")) == 2
++
++    assert _post_carry(client, mode="carry", batch="1", scope="grace").status_code == 302
++    with db.get_db() as conn:
++        assert db_imei.carryover_rows(conn, sid, scope="grace") == []
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="carried")} == {a, b}
++        all_rows = db_imei.carryover_rows(conn, sid, scope="all")
++        lost = db_imei.carryover_rows(conn, sid, scope="lost")
++        grace = db_imei.carryover_rows(conn, sid, scope="grace")
++        carried = db_imei.carryover_rows(conn, sid, scope="carried")
++    assert len(all_rows) == len(lost) + len(grace) + len(carried) == 2
++
++    assert _post_carry(client, mode="undo", imei_one=a, scope="carried").status_code == 302
++    with db.get_db() as conn:
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="grace")} == {a}
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="carried")} == {b}
++    assert [log["action"] for log in _carry_logs()] == ["结转", "结转", "撤销"]
++    assert _todo_raw(a)["state"] == "确认未办"
++
++
++def test_carry_skips_rows_outside_grace(client, monkeypatch):
++    """只有当前 grace 范围的行能结转：异地异网 / 已办 / 已结转过的一律跳过，库不变。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    remote = _insert_legacy("860000000001021", sold_day="2026-10-31", age_days=7, remain_days=0)
++    closed = _insert_legacy("860000000001022", sold_day="2026-10-31", age_days=7, remain_days=0)
++    ok = _insert_legacy("860000000001023", sold_day="2026-10-31", age_days=7, remain_days=0)
++    with db.get_db() as conn:
++        conn.execute("UPDATE imei_todo SET user_type='异地异网' WHERE imei=?", (remote,))
++        conn.execute("UPDATE imei_todo SET state='已办' WHERE imei=?", (closed,))
++
++    # 单台点不在范围的行：报错、不写审计
++    resp = _post_carry(client, mode="carry", imei_one=remote, scope="grace", follow_redirects=True)
++    assert "都不在「宽限已过」范围" in resp.get_data(as_text=True)
++    assert _carry_logs() == []
++
++    # 一次多选里混进去：只结转在范围的那台，其余跳过并报数
++    resp = _post_carry(
++        client,
++        mode="carry",
++        imei=[remote, closed, ok],
++        scope="grace",
++        follow_redirects=True,
++    )
++    html = resp.get_data(as_text=True)
++    assert "已结转 1 台" in html and "2 台不在宽限范围" in html
++    assert [log["imei"] for log in _carry_logs()] == [ok]
++
++    # 已经结转过的再点一次：没有可结转的，审计不重复写
++    resp = _post_carry(client, mode="carry", imei_one=ok, scope="grace", follow_redirects=True)
++    assert "没有可结转的" in resp.get_data(as_text=True)
++    assert len(_carry_logs()) == 1
++
++    # 不是已结转的行不能撤销
++    resp = _post_carry(client, mode="undo", imei_one=ok, scope="carried", follow_redirects=True)
++    assert "已撤销结转 1 台" in resp.get_data(as_text=True)
++    resp = _post_carry(client, mode="undo", imei_one=ok, scope="carried", follow_redirects=True)
++    assert "没有可撤销的" in resp.get_data(as_text=True)
++
++
++def test_carry_is_admin_only(client, monkeypatch):
++    """门店账号 POST 结转 → 302，库和审计都不动。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    imei = _insert_legacy("860000000001031", sold_day="2026-10-31", age_days=7, remain_days=0)
++    _login(client, "alpha")
++    resp = _post_carry(client, mode="carry", imei_one=imei, scope="grace")
++    assert resp.status_code == 302
++    assert _carry_logs() == []
++    sid = [_store_id()]
++    with db.get_db() as conn:
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="grace")} == {imei}
++
++
++def test_carry_data_layer_refuses_non_admin():
++    """数据层双保险：is_admin=False 直接 PermissionError，不留半条记录。"""
++    with db.get_db() as conn:
++        db_imei.ensure(conn)
++        with pytest.raises(PermissionError):
++            db_imei.carry_over(conn, ["860000000001099"], is_admin=False)
++        with pytest.raises(PermissionError):
++            db_imei.undo_carry(conn, ["860000000001099"], is_admin=False)
++    assert _carry_logs() == []
++
++
++def test_carry_page_counts_and_csv_match(client, monkeypatch):
++    """已结转 tab 的计数/行集/CSV 同源；守恒 全部 = 不在清单 + 宽限已过 + 已结转。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    a = _insert_legacy("860000000001041", sold_day="2026-10-31", age_days=7, remain_days=0)
++    b = _insert_legacy("860000000001042", sold_day="2026-10-31", age_days=7, remain_days=0)
++    lost = _insert_legacy("860000000001043", sold_day="2026-10-31", age_days=7, remain_days=0)
++    with db.get_db() as conn:
++        conn.execute("UPDATE imei_todo SET seen=0 WHERE imei=?", (lost,))
++
++    assert _post_carry(client, mode="carry", imei_one=a, scope="grace").status_code == 302
++
++    html = client.get("/imei/carryover?scope=carried").get_data(as_text=True)
++    assert "已结转（1）" in html
++    assert "全部（3）" in html and "不在最新清单（1）" in html and "宽限已过（1）" in html
++    assert a in html and b not in html and lost not in html
++
++    csv_resp = client.get("/imei/export/carryover?scope=carried")
++    body = csv_resp.get_data().decode("utf-8-sig")
++    header, *lines = [ln for ln in body.splitlines() if ln.strip()]
++    assert "结转时间" in header and "结转人" in header
++    assert len(lines) == 1 and a in lines[0]
++    assert lines[0].count(",") == header.count(",")
++
++    # 全部 tab 里能看到「已结转」标记，也不丢行
++    html_all = client.get("/imei/carryover?scope=all").get_data(as_text=True)
++    assert a in html_all and b in html_all and lost in html_all
++
++
++def test_reimport_keeps_carried_state(client, monkeypatch):
++    """结转后再重导同一批：carried 仍然成立（结转记在审计表，不靠清单行），grace 仍排除。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    imei = _insert_legacy("860000000001051", sold_day="2026-10-31", age_days=7, remain_days=0)
++    assert _post_carry(client, mode="carry", imei_one=imei, scope="grace").status_code == 302
++    _upload(client, _row(imei, ALPHA, remain=0), asof="2026-11-02")
++    sid = [_store_id()]
++    with db.get_db() as conn:
++        row = conn.execute(
++            "SELECT rule_ver, state FROM imei_todo WHERE imei=?", (imei,)
++        ).fetchone()
++        assert row["rule_ver"] == 1 and row["state"] == "确认未办"
++        assert {r["imei"] for r in db_imei.carryover_rows(conn, sid, scope="carried")} == {imei}
++        assert db_imei.carryover_rows(conn, sid, scope="grace") == []
++    assert len(_carry_logs()) == 1
++
++
++def test_grace_chip_and_label_follow_config(client, monkeypatch):
++    """P2 遗留：门店页「宽限已过」chip 有测试兜底；日期标签跟 IMEI_GRACE_END 走，不写死在模板。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    hit = _insert_legacy("860000000001061", sold_day="2026-10-31", age_days=7, remain_days=0)
++    remote = _insert_legacy("860000000001062", sold_day="2026-10-31", age_days=7, remain_days=0)
++    with db.get_db() as conn:
++        conn.execute("UPDATE imei_todo SET user_type='异地异网' WHERE imei=?", (remote,))
++    _login(client, "alpha")
++    page = client.get("/imei").get_data(as_text=True)
++    assert "宽限已过（11-16）" in page
++    # chip 只挂在 grace 行上：拿到 chip 的 <tr> 里只有命中那台
++    chip_rows = [seg for seg in page.split("<tr") if "宽限已过（11-16）" in seg]
++    assert len(chip_rows) == 1
++    assert hit in chip_rows[0] and remote not in chip_rows[0]
++
++    # 改期只改一个常量：页面/结转页标签一起跟着变，模板里没有写死 11-16
++    monkeypatch.setattr(db_imei, "IMEI_GRACE_END", "2026-12-01")
++    _freeze_after_grace(monkeypatch, day="2026-12-02")
++    assert db_imei.grace_label() == "12-01"
++    store_page = client.get("/imei").get_data(as_text=True)
++    assert "宽限已过（12-01）" in store_page and "11-16" not in store_page
++    _login(client)
++    admin_page = client.get("/imei/carryover").get_data(as_text=True)
++    assert "宽限至 12-01" in admin_page and "11-16" not in admin_page

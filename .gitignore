@@ -26,3 +26,11 @@ scripts/backup.env
 *.pdf
 docs/*preview*.png
 docs/*-2x.png
+
+# 2026-12-08 根目录整理：日报副本与业务数据/演练库不进版本库
+docs/daily/
+docs/data/
+docs/rehearsals/**/*.db
+docs/rehearsals/**/*.db-*
+.coverage
+*.patch.bak

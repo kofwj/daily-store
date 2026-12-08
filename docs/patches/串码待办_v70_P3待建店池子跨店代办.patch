@@ -1,0 +1,1580 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 8f35055..0e33d01 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -342,6 +342,22 @@ _SCHEMA_STMTS = (
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_imei_carry_log_imei ON imei_carry_log(imei, id DESC)",
+     "CREATE INDEX IF NOT EXISTS idx_imei_carry_log_store ON imei_carry_log(store_id, id DESC)",
++    """
++    CREATE TABLE IF NOT EXISTS imei_pool_lock (
++        id INTEGER PRIMARY KEY AUTOINCREMENT,
++        imei TEXT NOT NULL,
++        claim_store_id INTEGER NOT NULL REFERENCES stores(id),
++        claim_user_id INTEGER,
++        report_id INTEGER,
++        action TEXT NOT NULL DEFAULT '',
++        locked_at TEXT NOT NULL,
++        released_at TEXT,
++        released_by INTEGER
++    )
++    """,
++    # 一台机器同时只能有**一把**未释放的锁；释放后允许重新抢（历史行全部留着，释放不删行）
++    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_imei_pool_lock_open ON imei_pool_lock(imei) WHERE released_at IS NULL",
++    "CREATE INDEX IF NOT EXISTS idx_imei_pool_lock_store ON imei_pool_lock(claim_store_id, released_at)",
+ )
+ 
+ # ensure() 的快速路径要认全这些对象；新增审计表时同步加进来，否则老库会漏建。
+@@ -358,6 +374,9 @@ _SCHEMA_OBJECTS = (
+     "imei_carry_log",
+     "idx_imei_carry_log_imei",
+     "idx_imei_carry_log_store",
++    "imei_pool_lock",
++    "uniq_imei_pool_lock_open",
++    "idx_imei_pool_lock_store",
+ )
+ 
+ # 老库上补列（表是懒建的，之前跑过的库没有这些列）
+@@ -534,14 +553,22 @@ def import_rows(
+     asof: str = "",
+     *,
+     mark_seen: bool = True,
++    rule_ver: int = 2,
+ ) -> Dict[str, Any]:
+     """导入一份 CSV：台账（已售）或库存明细（未售）都认，按 IMEI 覆盖，不删行。
+ 
+     台账模式：`store` = POS 销售门店 → 状态已售，派给销售店。
+     库存模式：有「串码标签」列，只收 移动顺差 → 状态未售，派给库存登记店。
+     泰州行直接跳过（不计入库数，单独回报）。
++
++    `rule_ver` 只影响**新建行**（`ON CONFLICT` 不碰它，老行永远保持原值）：
++    1 = 2026-11-09 前存量（按库里 remain_days + 11-16 宽限看），2 = 按起算日实时算。
++    **全量导入（`mark_seen=True`）禁止写 1**：宽限是老存量的专利，外溢会让新机躲催办。
+     """
+     ensure(conn)
++    if int(rule_ver) != 2 and mark_seen:
++        raise ValueError("全量导入只能 rule_ver=2（1 只留给 2026-11-09 前存量，不能外溢）")
++    rule_ver = int(rule_ver)
+     try:
+         text = data.decode("utf-8-sig")
+     except UnicodeDecodeError:
+@@ -611,7 +638,7 @@ def import_rows(
+                 model, sp, sold_day, age_days, remain_days,
+                 stage, state, strength, evidence, pos_biz_type, data_flag,
+                 asof, rule_ver, seen, updated_at
+-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 1, ?)
++            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(imei) DO UPDATE SET
+                 status=excluded.status, store_id=excluded.store_id,
+                 sold_store=excluded.sold_store, own_store=excluded.own_store,
+@@ -643,6 +670,7 @@ def import_rows(
+                 _text(row.get(cols["pos_type"]), 40) if cols["pos_type"] else "",
+                 _text(row.get(cols["data_flag"]), 200) if cols["data_flag"] else "",
+                 stamp,
++                rule_ver,
+                 now,
+             ),
+         )
+@@ -1204,9 +1232,81 @@ def mark_summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> List[Dic
+     return out
+ 
+ 
+-def pool_summary(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+-    """池子按库存门店汇总：店名、台数、前三个机型（手机弱网别一上来铺 968 行）。"""
++def _unmapped_where() -> Tuple[str, List[Any]]:
++    """待建店池子的谓词（唯一来源）：`seen=1 AND status='已售' AND store_id IS NULL`，
++    **不加任何日期/天数/数据标记条件**（2026-11-10 用户拍板：超期照常能办）。
++
++    「未办」与 `summary.unmapped`、carryover 同一谓词：清单状态不是已办/已退货，
++    且最新一条自报不是已办/已退货。返回 `(where_sql, 占位参数)`，调用方自己加 join。
++    """
++    marks = ",".join("?" * len(CLOSED_STATES))
++    sql = (
++        "t.seen=1 AND t.status=? AND t.store_id IS NULL"
++        f" AND t.state NOT IN ({marks})"
++        f" AND COALESCE(r.action,'') NOT IN ({marks})"
++    )
++    return sql, [STATUS_SOLD, *CLOSED_STATES, *CLOSED_STATES]
++
++
++_LATEST_R_CTE = """
++        WITH latest_r AS (
++          SELECT imei, action, created_at, user_id
++          FROM imei_reports
++          WHERE id IN (SELECT MAX(id) FROM imei_reports GROUP BY imei)
++        )
++"""
++
++
++def pool_summary(
++    conn: sqlite3.Connection, *, source: str = "stock"
++) -> List[Dict[str, Any]]:
++    """池子分组汇总，两种来源各自一套口径（不复制查询、不改库存语义）：
++
++    - `source='stock'`（默认）：在库未售的顺差机，按**库存登记门店**（own_store）分组；
++    - `source='unmapped'`：待建店待办（已售但门店档案里没有），按 **dispatch_store**
++      （POS 销售店名）分组——已售行的 `own_store` 全是空串，按它分组会塌成一行「未登记」。
++    """
+     ensure(conn)
++    if source == "unmapped":
++        where, pool_params = _unmapped_where()
++        rows = list(
++            conn.execute(
++                _LATEST_R_CTE
++                + f"""
++                SELECT t.dispatch_store AS grp, COUNT(*) AS n,
++                       COUNT(DISTINCT CASE WHEN t.model<>'' THEN t.model END) AS models
++                FROM imei_todo t
++                LEFT JOIN latest_r r ON r.imei = t.imei
++                WHERE {where}
++                GROUP BY t.dispatch_store ORDER BY n DESC
++                """,
++                pool_params,
++            )
++        )
++        seg: Dict[str, List[Dict[str, Any]]] = {}
++        for row in conn.execute(
++            _LATEST_R_CTE
++            + f"""
++            SELECT t.dispatch_store AS grp, t.model, COUNT(*) AS n
++            FROM imei_todo t
++            LEFT JOIN latest_r r ON r.imei = t.imei
++            WHERE {where}
++            GROUP BY t.dispatch_store, t.model ORDER BY t.dispatch_store, n DESC
++            """,
++            pool_params,
++        ):
++            bucket = seg.setdefault(row["grp"] or "", [])
++            if len(bucket) < 3:
++                bucket.append({"model": row["model"] or "未登记", "n": row["n"]})
++        return [
++            {
++                "own_store": row["grp"] or "(空)",
++                "dispatch_store": row["grp"] or "(空)",
++                "n": row["n"],
++                "models": seg.get(row["grp"] or "", []),
++            }
++            for row in rows
++        ]
+     rows = list(
+         conn.execute(
+             """
+@@ -1241,14 +1341,47 @@ def pool_summary(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+ 
+ 
+ def pool_rows(
+-    conn: sqlite3.Connection, limit: int = 0, own_store: str = ""
++    conn: sqlite3.Connection,
++    limit: int = 0,
++    own_store: str = "",
++    *,
++    source: str = "stock",
+ ) -> List[Dict[str, Any]]:
+-    """南通池子里还没卖的顺差机器（第二阶段「可用串码查询」的口子）。
++    """南通池子里可以动手的机器（第二阶段「可用串码查询」的口子）。
+ 
+     这条查询**不按门店过滤**：池子是共享的，A 店可以卖 B 店库存的机器，
+     所以谁登录都能看到全池；真要调拨还是走线下审批，这里只回答「池子里有什么」。
++
++    `source`：
++    - `stock`（默认）：在库未售，行为与改前逐行一致；
++    - `unmapped`：待建店待办 = 已售但门店档案里没有的机器（`store_id IS NULL`），
++      **不设任何日期门**，超期行照样在池子里、照样可提交，只多一个 `overdue` 提示。
+     """
+     ensure(conn)
++    if source == "unmapped":
++        where, pool_params = _unmapped_where()
++        sql = (
++            _LATEST_R_CTE
++            + f"""
++            SELECT t.imei, t.model, t.sp, t.sold_store, t.dispatch_store, t.store_id,
++                   t.sold_day, t.age_days, t.remain_days, t.stage, t.state, t.data_flag,
++                   t.user_type, t.manual_activated_at, t.asof, t.status, t.rule_ver,
++                   r.action AS report_action, r.created_at AS report_at,
++                   u.display_name AS reporter
++            FROM imei_todo t
++            LEFT JOIN latest_r r ON r.imei = t.imei
++            LEFT JOIN users u ON u.id = r.user_id
++            WHERE {where}
++            ORDER BY t.remain_days, t.dispatch_store, t.imei
++            """
++        )
++        if own_store:
++            sql = sql.replace("ORDER BY", "AND t.dispatch_store=? ORDER BY")
++            pool_params = [*pool_params, own_store]
++        if limit:
++            sql += " LIMIT ?"
++            pool_params = [*pool_params, int(limit)]
++        return enrich([dict(row) for row in conn.execute(sql, pool_params)])
+     sql = """
+         SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.store_id,
+                t.sold_day, t.asof, s.name AS store_name, s.short_name AS store_short
+@@ -1351,24 +1484,25 @@ def summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> Dict[str, Any
+     ).fetchone()[0]
+     unmapped = 0
+     if ids:
++        where, where_params = _unmapped_where()
+         unmapped = conn.execute(
+-            f"""
+-            WITH latest_r AS (
+-              SELECT imei, action
+-              FROM imei_reports
+-              WHERE id IN (SELECT MAX(id) FROM imei_reports GROUP BY imei)
+-            )
+-            SELECT COUNT(*) FROM imei_todo t
+-            LEFT JOIN latest_r r ON r.imei = t.imei
+-            WHERE t.seen=1 AND t.status=? AND t.store_id IS NULL
+-              AND t.state NOT IN ({closed_marks})
+-              AND COALESCE(r.action, '') NOT IN ({closed_marks})
+-            """,
+-            [STATUS_SOLD, *CLOSED_STATES, *CLOSED_STATES],
++            _LATEST_R_CTE
++            + f"SELECT COUNT(*) FROM imei_todo t LEFT JOIN latest_r r ON r.imei = t.imei WHERE {where}",
++            where_params,
+         ).fetchone()[0]
+     pool = conn.execute(
+         "SELECT COUNT(*) FROM imei_todo WHERE seen=1 AND status=?", (STATUS_STOCK,)
+     ).fetchone()[0]
++    # 本店代办：待建店池子里由**本店**（claim_store_id）已经锁定的台数（未释放）
++    claimed = 0
++    if ids:
++        claimed = conn.execute(
++            f"""
++            SELECT COUNT(*) FROM imei_pool_lock
++            WHERE released_at IS NULL AND {_store_in('claim_store_id', ids)[0]}
++            """,
++            _store_in("claim_store_id", ids)[1],
++        ).fetchone()[0]
+     return {
+         "open": int(row["open_n"] or 0),
+         "overdue": int(row["overdue_n"] or 0),
+@@ -1380,6 +1514,9 @@ def summary(conn: sqlite3.Connection, store_ids: Sequence[int]) -> Dict[str, Any
+         "stores": int(row["store_n"] or 0),
+         "unmapped": int(unmapped or 0),
+         "pool": int(pool or 0),
++        # 待建店池子（= unmapped，同一谓词，测试断言两者相等）；页头「待建店 M」用它
++        "pool_unmapped": int(unmapped or 0),
++        "claimed": int(claimed or 0),
+     }
+ 
+ 
+@@ -1393,11 +1530,15 @@ def add_report(
+     note: str = "",
+     photo: str = "",
+     user_id: Optional[int] = None,
++    begin: bool = True,
+ ) -> int:
+     """门店自报一条（只增不改）。返回新记录 id。
+ 
+     选「已办」时业务类型必填（四类之一或「其他」，选「其他」必填说明，记录不全的两类必填说明或截图）；
+     选「已退货 / 待核」时不要求业务类型。「非本店」已下线，新报直接拒绝。
++
++    `begin=False` 给「抢锁 → 写报告」同一事务用：`claim_pool_row()` 已经 `BEGIN IMMEDIATE`，
++    再抢一次只会被 `db_core` 吞掉并刷 warning 日志。
+     """
+     ensure(conn)
+     if action not in ACTIONS:
+@@ -1417,7 +1558,8 @@ def add_report(
+             )
+     else:
+         biz = ""
+-    begin_immediate(conn)
++    if begin:
++        begin_immediate(conn)
+     cur = conn.execute(
+         """
+         INSERT INTO imei_reports(imei, store_id, action, biz_type, note, photo, user_id, created_at)
+@@ -1428,6 +1570,197 @@ def add_report(
+     return int(cur.lastrowid or 0)
+ 
+ 
++def pool_open_row(conn: sqlite3.Connection, imei: str) -> Optional[Dict[str, Any]]:
++    """按 IMEI 取一条**待建店池子行**（`store_id IS NULL` + 已售 + 未办）；不在池子返回 None。
++
++    这层只回答「这串码能不能代办」，**不判断日期**：不设 7 天窗/remain 门槛（2026-11-10 拍板）。
++    """
++    ensure(conn)
++    where, params = _unmapped_where()
++    row = conn.execute(
++        _LATEST_R_CTE
++        + f"""
++        SELECT t.imei, t.model, t.sold_store, t.dispatch_store, t.sold_day,
++               t.remain_days, t.state, t.data_flag, t.user_type, t.manual_activated_at,
++               t.rule_ver, t.asof, t.status
++        FROM imei_todo t
++        LEFT JOIN latest_r r ON r.imei = t.imei
++        WHERE {where} AND t.imei=?
++        """,
++        [*params, str(imei).strip()],
++    ).fetchone()
++    return dict(row) if row else None
++
++
++def claim_pool_row(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    claim_store_id: int,
++    action: str = "",
++    user_id: Optional[int] = None,
++) -> Dict[str, Any]:
++    """代办待建店机器时先抢锁：`imei_pool_lock` 一台只能被一家店办（V0.3.70 一期）。
++
++    为什么要锁而不是写回 `imei_todo.store_id`：下一份全量清单的 `DO UPDATE` 会把 store_id
++    覆盖回 POS 解析结果（待建店又变 NULL），写了也会被冲掉；而锁表是只增的审计事实。
++
++    - 本函数内含 `BEGIN IMMEDIATE`，调用方随后的 `add_report(..., begin=False)` 复用同一事务；
++      任一步失败由外层 `get_db()` 回滚（锁与自报同生同死，不会只留一半）；
++    - 已被别的店锁住 → `ValueError`（带店简称与锁时间，**不回显对方报告内容**）；
++    - 自己已锁过 → 幂等返回原锁（同一家店重复提交不报冲突）；
++    - 不在待建店池子里 → `ValueError`（已建档 / 已办 / 清单里没有）。
++    """
++    ensure(conn)
++    imei = str(imei).strip()
++    store_id = int(claim_store_id)
++    begin_immediate(conn)
++    # 先看锁：本店已经抢过就直接幂等返回（同一家店可以「待核 → 已办」接着补报，
++    # 那条行在第一次自报后就已经不在池子里了，所以锁必须先查、池子判定后查）
++    cur = conn.execute(
++        """
++        SELECT l.*, s.short_name AS claim_short, s.name AS claim_name
++        FROM imei_pool_lock l
++        LEFT JOIN stores s ON s.id = l.claim_store_id
++        WHERE l.imei=? AND l.released_at IS NULL
++        """,
++        (imei,),
++    ).fetchone()
++    if cur is not None:
++        if int(cur["claim_store_id"]) == store_id:
++            return {
++                "imei": imei,
++                "claim_store_id": store_id,
++                "locked_at": cur["locked_at"],
++                "own": True,
++                # 已经自报过的话这行可能已不在池子里（None 是正常的，调用方别当错）
++                "row": pool_open_row(conn, imei),
++            }
++        who = (cur["claim_short"] or cur["claim_name"] or "其他门店")
++        when = str(cur["locked_at"] or "")[5:16]
++        raise ValueError(f"这台已被 {who} 在 {when} 办理，不用重复报")
++    row = pool_open_row(conn, imei)
++    if row is None:
++        raise ValueError("这台不在待建店池子里（可能已办理、已退货或不在最新清单）")
++    try:
++        conn.execute(
++            """
++            INSERT INTO imei_pool_lock(
++                imei, claim_store_id, claim_user_id, report_id, action, locked_at
++            ) VALUES (?, ?, ?, NULL, ?, ?)
++            """,
++            (imei, store_id, int(user_id) if user_id is not None else None, _text(action, 20), _now()),
++        )
++    except sqlite3.IntegrityError:
++        raise ValueError("这台已被其他门店办理，不用重复报") from None
++    return {
++        "imei": imei,
++        "claim_store_id": store_id,
++        "locked_at": _now(),
++        "own": False,
++        "row": row,
++    }
++
++
++def attach_claim_report(conn: sqlite3.Connection, imei: str, report_id: int) -> None:
++    """把锁上的 `report_id` 补成对应的自报记录（同一事务内调用）。"""
++    if report_id:
++        conn.execute(
++            "UPDATE imei_pool_lock SET report_id=? WHERE imei=? AND released_at IS NULL",
++            (int(report_id), str(imei).strip()),
++        )
++
++
++def release_pool_lock(
++    conn: sqlite3.Connection,
++    *,
++    imei: str,
++    is_admin: bool = False,
++    user_id: Optional[int] = None,
++) -> Dict[str, Any]:
++    """管理员释放锁（只记 `released_at/released_by`，**不删行**）。
++
++    默认不自动回池：已退货 / 办错了由管理员手动放回，留审计可查。
++    """
++    if not is_admin:
++        raise PermissionError("forbidden")
++    ensure(conn)
++    imei = str(imei).strip()
++    begin_immediate(conn)
++    cur = conn.execute(
++        "SELECT id FROM imei_pool_lock WHERE imei=? AND released_at IS NULL", (imei,)
++    ).fetchone()
++    if cur is None:
++        raise ValueError("这台没有未释放的代办锁")
++    now = _now()
++    conn.execute(
++        "UPDATE imei_pool_lock SET released_at=?, released_by=? WHERE id=?",
++        (now, int(user_id) if user_id is not None else None, int(cur["id"])),
++    )
++    return {"imei": imei, "released_at": now}
++
++
++def pool_claims(
++    conn: sqlite3.Connection,
++    store_ids: Sequence[int],
++) -> List[Dict[str, Any]]:
++    """本店代办过的待建店机器（锁未释放）：`/imei` 页折叠区用。
++
++    归属只认锁表，不写回 `imei_todo.store_id`；行上带原售出店（`dispatch_store`）。
++    池子行已办理完（已办/已退货）后从池子退出，但仍会留在这里，直到管理员释放。
++    """
++    ensure(conn)
++    ids = [int(s) for s in store_ids]
++    if not ids:
++        return []
++    clause, params = _store_in("l.claim_store_id", ids)
++    rows = conn.execute(
++        f"""
++        SELECT l.imei, l.claim_store_id, l.action AS claim_action, l.locked_at,
++               t.model, t.dispatch_store, t.sold_store, t.sold_day, t.remain_days,
++               t.state, t.data_flag, t.user_type, t.manual_activated_at, t.rule_ver,
++               t.asof, t.status, t.store_id,
++               s.short_name AS claim_short, s.name AS claim_name,
++               COALESCE(u.display_name, u.username, '') AS actor,
++               r.action AS report_action, r.biz_type AS report_biz_type,
++               r.created_at AS report_at, r.photo AS report_photo
++        FROM imei_pool_lock l
++        JOIN imei_todo t ON t.imei = l.imei
++        LEFT JOIN stores s ON s.id = l.claim_store_id
++        LEFT JOIN users u ON u.id = l.claim_user_id
++        LEFT JOIN imei_reports r ON r.id = l.report_id
++        WHERE l.released_at IS NULL AND {clause}
++        ORDER BY l.locked_at DESC, l.imei
++        """,
++        params,
++    )
++    out = [dict(row) for row in rows]
++    return enrich(out)
++
++
++def claim_log_rows(
++    conn: sqlite3.Connection, limit: int = 100
++) -> List[Dict[str, Any]]:
++    """代办锁审计（最近在前）：谁在哪家店抢了哪台、办了什么、释放了没有。"""
++    ensure(conn)
++    limit = max(1, min(int(limit), 500))
++    rows = conn.execute(
++        """
++        SELECT l.*, s.short_name AS claim_short, s.name AS claim_name,
++               COALESCE(u.display_name, u.username, '') AS actor,
++               COALESCE(ru.display_name, ru.username, '') AS releaser
++        FROM imei_pool_lock l
++        LEFT JOIN stores s ON s.id = l.claim_store_id
++        LEFT JOIN users u ON u.id = l.claim_user_id
++        LEFT JOIN users ru ON ru.id = l.released_by
++        ORDER BY l.locked_at DESC, l.imei
++        LIMIT ?
++        """,
++        (limit,),
++    )
++    return [dict(row) for row in rows]
++
++
+ def photo_store(conn: sqlite3.Connection, name: str) -> Optional[int]:
+     """截图文件名 → 落在哪家店。看图的人必须能看那家店，别拿链接猜别家清单。"""
+     row = conn.execute(
+@@ -1639,11 +1972,14 @@ def export_reports(conn: sqlite3.Connection, store_ids: Sequence[int]) -> List[s
+                    COALESCE(t.pos_biz_type, '') AS pos_type,
+                    COALESCE(t.user_type, '') AS user_type,
+                    COALESCE(t.manual_activated_at, '') AS manual_activated_at,
++                   COALESCE(t.sold_store, t.dispatch_store, '') AS sold_store,
++                   COALESCE(l.claim_store_id, 0) AS claim_store_id,
+                    r.note, r.photo, r.created_at,
+                    COALESCE(u.display_name, u.username, '') AS reporter
+             FROM imei_reports r
+             JOIN stores s ON s.id = r.store_id
+             LEFT JOIN imei_todo t ON t.imei = r.imei
++            LEFT JOIN imei_pool_lock l ON l.imei = r.imei AND l.report_id = r.id
+             LEFT JOIN users u ON u.id = r.user_id
+             WHERE {clause}
+             ORDER BY r.id
+diff --git a/app/templates/imei.html b/app/templates/imei.html
+index 9ec0494..ee12644 100644
+--- a/app/templates/imei.html
++++ b/app/templates/imei.html
+@@ -40,6 +40,7 @@
+           {% if row.in_grace %}<div><span class="chip">宽限已过（{{ grace_label }}）</span></div>{% endif %}
+           {% if row.act_state %}<div><span class="chip">{{ row.user_type }}{% if row.act_state == '待激活' %}·待激活{% else %}·已激活 {{ row.manual_activated_at[5:] }}{% endif %}</span></div>{% endif %}
+           {% if row.data_flag %}<div><span class="chip">{{ row.data_flag }}</span></div>{% endif %}
++          {% if not row.store_id %}<div><span class="chip warn-chip">待建店 · 谁办算谁</span></div>{% endif %}
+         </td>
+         <td>
+           {% if row.report_action %}
+@@ -64,6 +65,18 @@
+               <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+               <input type="hidden" name="imei" value="{{ row.imei }}">
+               <input type="hidden" name="back" value="{{ request.full_path }}">
++              {% if not row.store_id %}
++              {# 待建店行：售出店还没建账号，结论记到「谁办算谁」的那家店 #}
++              {% if target_stores|length > 1 %}
++              <select name="target_store_id" required>
++                <option value="" selected disabled>记到哪家店（本店代办，必选）</option>
++                {% for s in target_stores %}<option value="{{ s.id }}">{{ s.short_name or s.name }}</option>{% endfor %}
++              </select>
++              {% else %}
++              <input type="hidden" name="target_store_id" value="{{ target_stores[0].id if target_stores else '' }}">
++              <p class="muted">这台是待建店（售出店没建账号），办了记在本店名下：{{ target_stores[0].short_name if target_stores else '没有可写的门店' }}</p>
++              {% endif %}
++              {% endif %}
+               <select name="action">
+                 {% for a in actions %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
+               </select>
+@@ -136,7 +149,10 @@
+         <option value="all" {{ 'selected' if show == 'all' }}>全部（含已办）</option>
+       </select>
+     </label>
+-    <a class="btn ghost" href="{{ url_for('imei_pool') }}">串码池 {{ cards.pool }} 台</a>
++    <a class="btn ghost" href="{{ url_for('imei_pool') }}">串码池（在库）{{ cards.pool }} 台</a>
++    {% if is_admin %}
++    <a class="btn ghost" href="{{ url_for('imei_pool', tab='unmapped') }}">待建店待办 {{ cards.pool_unmapped }} 台</a>
++    {% endif %}
+   </form>
+ </div>
+ 
+@@ -164,17 +180,46 @@
+   <div class="kpi">
+     <div class="muted">门店已自报</div>
+     <div class="kpi-num">{{ cards.reported }}</div>
+-    <div class="muted">含截图</div>
++    <div class="muted">{% if cards.claimed %}＋本店代办 {{ cards.claimed }} 台{% else %}含截图{% endif %}</div>
+   </div>
+ </div>
+ 
+ {% if is_admin and cards.unmapped %}
+ <p class="flash-inline warn">
+   <strong>{{ cards.unmapped }} 台</strong> 的销售门店在门店档案里没有（在营但没建账号），
+-  只在管理员这里显示。补门店档案或确认改名后重新导入即可自动归位。
++  这些机器在 <a href="{{ url_for('imei_pool', tab='unmapped') }}">待建店池子</a> 里，任何门店都能代办（谁办算谁）。
++  补门店档案或确认改名后重新导入即可自动归位。
++  <br><span class="muted">注意：待建店不计入上面「已售未办」「过了 7 天」的统计（那些只算已建档门店），所以列表里有逾期行而上面的数字是 0 属于正常。</span>
+ </p>
+ {% endif %}
+ 
++{% if claims %}
++<details class="card" open>
++  <summary>本店代办（其他店售出）{{ claims|length }} 台</summary>
++  <div class="report-table-scroll">
++    <table class="data report-grid">
++      <thead>
++        <tr><th>串码</th><th>机型</th><th>原售出店</th><th>售出日</th><th>代办店</th><th>提交结论</th><th>时间</th></tr>
++      </thead>
++      <tbody>
++        {% for c in claims %}
++        <tr>
++          <td class="num">{{ c.imei }}</td>
++          <td>{{ c.model or '—' }}</td>
++          <td>{{ c.dispatch_store or c.sold_store or '—' }}</td>
++          <td class="num">{{ (c.sold_day or '')[:10] }}</td>
++          <td>{{ c.claim_short or c.claim_name or '—' }}</td>
++          <td>{% if c.report_action %}<span class="chip">{{ c.report_action }}</span>{% if c.report_biz_type %}<span class="chip">{{ c.report_biz_type }}</span>{% endif %}{% else %}<span class="muted">未报（只抢了锁）</span>{% endif %}</td>
++          <td class="muted">{{ (c.locked_at or '')[:16] }}</td>
++        </tr>
++        {% endfor %}
++      </tbody>
++    </table>
++  </div>
++  <p class="muted">归属只记在代办锁上，不改原清单的门店（下份清单重导也不会被覆盖）。</p>
++</details>
++{% endif %}
++
+ {% if is_admin %}
+ <p class="muted">
+   <a href="{{ url_for('imei_marks') }}">门店标记清单{% if marked_n %}（{{ marked_n }} 台）{% endif %}</a>
+diff --git a/app/templates/imei_pool.html b/app/templates/imei_pool.html
+index e816790..4dcd952 100644
+--- a/app/templates/imei_pool.html
++++ b/app/templates/imei_pool.html
+@@ -6,38 +6,66 @@
+   <div class="page-title">
+     <h1>串码池</h1>
+     <p class="muted">
++      {% if tab == 'unmapped' %}
++      待建店待办（销售门店还没建账号）· 共 {{ total }} 台 / {{ stores|length }} 家店
++      {% else %}
+       南通共享池里还没卖掉的顺差机器 · 共 {{ total }} 台 / {{ stores|length }} 家店
++      {% endif %}
+       {% if cards.asof %} · 清单截至 {{ cards.asof }}{% endif %}
+     </p>
+   </div>
+   <form method="get" class="page-filters">
++    <label class="filter">
++      <span>视图</span>
++      <select name="tab" onchange="this.form.submit()">
++        <option value="stock" {{ 'selected' if tab != 'unmapped' }}>在库待售（{{ cards.pool }} 台）</option>
++        <option value="unmapped" {{ 'selected' if tab == 'unmapped' }}>待建店待办（{{ cards.pool_unmapped }} 台）</option>
++      </select>
++    </label>
+     <a class="btn ghost" href="{{ url_for('imei_page') }}">回串码待办</a>
+   </form>
+ </div>
+ 
++{% if tab == 'unmapped' %}
++<p class="flash-inline warn">
++  这些机器已经卖了，但销售门店还没建账号，所以没派到任何门店。
++  <strong>谁办算谁</strong>：任何门店只要在移动库里能查到，都可以直接在这里提交（结论记到本店名下）。
++  超期的照常能办，页面上只标「已过 7 天窗口」提示，不拦。
++  <br><span class="muted">待建店不计入「串码待办」页头的已售未办/逾期统计（那些只算已建档门店）。</span>
++</p>
++{% else %}
+ <p class="flash-inline warn">
+   池子是共享的：机器登记在 A 店，B 店也能卖（串码会跨店调拨）。
+   这一页只回答「池子里还有什么」，调拨仍走线下审批，系统不代替门店做决定。
+ </p>
++{% endif %}
+ 
+ {% if not one %}
+ {% if not stores %}
++{% if tab == 'unmapped' %}
++<p class="muted">现在没有待建店的机器。台账里出现「门店档案里没有」的行时，这里会自动填上。</p>
++{% else %}
+ <p class="muted">池子是空的。导入一份库存明细（含「串码标签」列）就会填上。</p>
+ {% endif %}
++{% endif %}
+ <div class="report-table-scroll">
+   <table class="data report-grid">
+     <thead>
++      {% if tab == 'unmapped' %}
++      <tr><th>原售出店（POS）</th><th>待办</th><th>主要机型</th><th></th></tr>
++      {% else %}
+       <tr><th>库存登记门店</th><th>在库待售</th><th>主要机型</th><th></th></tr>
++      {% endif %}
+     </thead>
+     <tbody>
+       {% for s in stores %}
+       <tr>
+-        <td>{{ s.own_store or '未登记' }}</td>
++        <td>{{ (s.own_store if tab != 'unmapped' else s.dispatch_store) or '未登记' }}</td>
+         <td class="num">{{ s.n }} 台</td>
+         <td class="muted">
+           {% for m in s.models %}{{ m.model }} ×{{ m.n }}{% if not loop.last %} · {% endif %}{% endfor %}
+         </td>
+-        <td><a href="{{ url_for('imei_pool', store=s.own_store, by=by) }}">看看这 {{ s.n }} 台</a></td>
++        <td><a href="{{ url_for('imei_pool', store=(s.own_store if tab != 'unmapped' else s.dispatch_store), by=by, tab=tab) }}">看看这 {{ s.n }} 台</a></td>
+       </tr>
+       {% endfor %}
+     </tbody>
+@@ -47,22 +75,88 @@
+ <div class="page-head">
+   <div class="page-title">
+     <h2>{{ one }}</h2>
+-    <p class="muted">{{ shown }} 台在库待售</p>
++    <p class="muted">{{ shown }} 台{% if tab == 'unmapped' %}待建店待办{% else %}在库待售{% endif %}</p>
+   </div>
+   <form method="get" class="page-filters">
+-    <a class="btn ghost" href="{{ url_for('imei_pool') }}">回全池</a>
++    <input type="hidden" name="tab" value="{{ tab }}">
++    <a class="btn ghost" href="{{ url_for('imei_pool', tab=tab) }}">回全池</a>
+   </form>
+ </div>
+ 
+ {% if not groups %}
+-<p class="muted">这家店没有在库的顺差机器。</p>
++<p class="muted">
++  {% if tab == 'unmapped' %}这家店没有待建店的机器。{% else %}这家店没有在库的顺差机器。{% endif %}
++</p>
+ {% endif %}
+ 
+ {% for group in groups %}
+ <div class="card">
+   {% if group.key %}<h2>{{ group.key }} <span class="muted">{{ group.rows|length }} 台</span></h2>{% endif %}
+   <div class="report-table-scroll">
+-    <table class="data report-grid">
++    <table class="data report-grid imei-grid">
++      {% if tab == 'unmapped' %}
++      <thead>
++        <tr><th>机型</th><th>串码</th><th>原售出店</th><th>售出日</th><th>剩余</th><th>数据标记</th><th>操作</th></tr>
++      </thead>
++      <tbody>
++        {% for row in group.rows %}
++        <tr>
++          <td>{{ row.model or '—' }}{% if row.sp %}<div class="muted">{{ row.sp }}</div>{% endif %}</td>
++          <td class="num">{{ row.imei }}</td>
++          <td>{{ row.dispatch_store or row.sold_store or '—' }}</td>
++          <td class="num">{{ (row.sold_day or '')[:10] }}</td>
++          <td class="num {{ 'neg' if row.remain_eff < 0 else '' }}">
++            {% if row.remain_eff < 0 %}
++              逾期 {{ -row.remain_eff }} 天
++              <div><span class="chip">已过 7 天窗口</span></div>
++              <div class="muted">只要移动库里能查到，照常可以办</div>
++            {% else %}
++              剩 {{ row.remain_eff }} 天
++            {% endif %}
++            {% if row.report_action %}<div><span class="chip">{{ row.report_action }}</span>{{ row.reporter or '' }}</div>{% endif %}
++          </td>
++          <td>
++            {% if row.data_flag %}<span class="chip">{{ row.data_flag }}</span>{% else %}<span class="muted">—</span>{% endif %}
++            {% if row.act_state %}<div><span class="chip">{{ row.user_type }}{% if row.act_state == '待激活' %}·待激活{% else %}·已激活 {{ row.manual_activated_at[5:] }}{% endif %}</span></div>{% endif %}
++          </td>
++          <td class="col-act">
++            {% if can_write %}
++            <details class="imei-report">
++              <summary>本店代办</summary>
++              <form method="post" action="{{ url_for('imei_report') }}" enctype="multipart/form-data" class="imei-report-form">
++                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
++                <input type="hidden" name="imei" value="{{ row.imei }}">
++                <input type="hidden" name="back" value="{{ request.full_path }}">
++                {% if target_stores|length > 1 %}
++                <select name="target_store_id" required>
++                  <option value="" selected disabled>记到哪家店（本店代办，必选）</option>
++                  {% for s in target_stores %}<option value="{{ s.id }}">{{ s.short_name or s.name }}</option>{% endfor %}
++                </select>
++                {% else %}
++                <input type="hidden" name="target_store_id" value="{{ target_stores[0].id if target_stores else '' }}">
++                <p class="muted">记在本店名下：{{ target_stores[0].short_name if target_stores else '没有可写的门店' }}</p>
++                {% endif %}
++                <select name="action">
++                  {% for a in actions %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
++                </select>
++                <select name="biz_type" required>
++                  <option value="" selected disabled>业务类型（必选）</option>
++                  {% for b in biz_choices %}<option value="{{ b }}">{{ b }}</option>{% endfor %}
++                </select>
++                <div class="muted biz-hint" hidden></div>
++                <input type="text" name="note" maxlength="200" placeholder="说明（选「其他」必填，其他情况可写受理单号）">
++                <input type="file" name="photo" accept="image/png,image/jpeg,image/webp">
++                <button type="submit">提交</button>
++              </form>
++            </details>
++            {% else %}
++            <span class="muted">只读账号不能代办</span>
++            {% endif %}
++          </td>
++        </tr>
++        {% endfor %}
++      </tbody>
++      {% else %}
+       <thead>
+         <tr><th>机型</th><th>串码</th><th>库存登记门店</th><th>状态</th></tr>
+       </thead>
+@@ -76,9 +170,57 @@
+         </tr>
+         {% endfor %}
+       </tbody>
++      {% endif %}
+     </table>
+   </div>
+ </div>
+ {% endfor %}
+ {% endif %}
++{% if tab == 'unmapped' and can_write %}
++<script>
++(function () {
++  var NEEDS = {{ needs_evidence|tojson }};
++  var OTHER = {{ biz_other|tojson }};
++  var MSG = "「送2G流量」「顺差让利」这类业务系统记录不全，查到就能对上，查不到也算正常，请务必上传受理单或截图";
++  function sync(form) {
++    var actEl = form.elements["action"];
++    var bizEl = form.elements["biz_type"];
++    var noteEl = form.elements["note"];
++    var hint = form.querySelector(".biz-hint");
++    var isDone = !actEl || actEl.value === "已办";
++    if (!isDone) {
++      bizEl.value = "";
++      bizEl.required = false;
++      bizEl.disabled = true;
++      bizEl.hidden = true;
++      noteEl.required = false;
++      hint.hidden = true;
++      hint.textContent = "";
++      noteEl.placeholder = "说明（可选，如退货单号、调往哪家店、待核原因）";
++      return;
++    }
++    bizEl.hidden = false;
++    bizEl.disabled = false;
++    bizEl.required = true;
++    var biz = bizEl.value;
++    noteEl.required = biz === OTHER;
++    var need = NEEDS.indexOf(biz) >= 0;
++    hint.hidden = !need;
++    hint.textContent = need ? MSG : "";
++  }
++  document.addEventListener("DOMContentLoaded", function () {
++    Array.prototype.forEach.call(
++      document.querySelectorAll("form.imei-report-form"),
++      function (form) {
++        var actEl = form.elements["action"];
++        var bizEl = form.elements["biz_type"];
++        if (actEl) { actEl.addEventListener("change", function () { sync(form); }); }
++        if (bizEl) { bizEl.addEventListener("change", function () { sync(form); }); }
++        sync(form);
++      }
++    );
++  });
++})();
++</script>
++{% endif %}
+ {% endblock %}
+diff --git a/app/views_imei.py b/app/views_imei.py
+index 1ada305..d5f1483 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -63,6 +63,11 @@ def _carryover_scope(value: str) -> str:
+     return value if value in ("all", "lost", "grace", "carried") else "all"
+ 
+ 
++def _pool_tab(value: str) -> str:
++    """串码池的 tab：stock（默认＝原有在库视图）/ unmapped（待建店待办），其他值当 stock。"""
++    return "unmapped" if value == "unmapped" else "stock"
++
++
+ def _to_rgb(im: Any) -> Any:
+     """透明图先铺白底再转 RGB——直接砍 alpha，透明区的文字会压成黑块/花边。"""
+     from PIL import Image
+@@ -126,6 +131,31 @@ def _can_write(role: str) -> bool:
+     return role in ("admin", "filler", "city")
+ 
+ 
++def _claim_target_store(conn, raw: str, back: str) -> Optional[int]:
++    """待建店池子行该记到哪家店：`target_store_id` 优先；没传且只有 1 家可访问店就默认那家。
++
++    - 只有 1 家店：不用选，直接那家（覆盖大多数店员账号）；
++    - 多家店 / admin：必须显式选，没选就 flash 让重选（**不静默落默认店**）；
++    - 选了没权限的店 → 403（由调用方按返回值判，这里直接抛给路由）。
++    """
++    stores = accessible_stores(conn)
++    ids = [int(s["id"]) for s in stores]
++    if not ids:
++        flash("你的账号没有可写的门店，不能代办", "error")
++        return None
++    if raw:
++        try:
++            store_id = int(raw)
++        except ValueError:
++            flash("代办门店选得不对，请重选", "error")
++            return None
++        return store_id
++    if len(ids) == 1:
++        return ids[0]
++    flash("这条是待建店（销售门店还没建账号），先在行里选「本店代办」要记到哪家店", "error")
++    return None
++
++
+ def register_imei(app) -> None:
+     @app.route("/imei")
+     @login_required
+@@ -163,6 +193,10 @@ def register_imei(app) -> None:
+                 if is_admin
+                 else 0
+             )
++            # 本店代办过（未释放）的待建店机器：归属只认锁表，不写回 imei_todo.store_id
++            claims = db_imei.pool_claims(conn, ids)
++            # 「本店代办」下拉只列本人可写的门店（不受页面 city/manager 筛选影响）
++            target_stores = stores
+         groups: List[Dict[str, Any]] = []
+         by_store: Dict[Any, Dict[str, Any]] = {}
+         for row in rows:
+@@ -185,6 +219,8 @@ def register_imei(app) -> None:
+             "imei.html",
+             groups=groups,
+             cards=cards,
++            claims=claims,
++            target_stores=target_stores,
+             marks=marks,
+             review_n=review_n,
+             carryover_n=carryover_n,
+@@ -439,10 +475,18 @@ def register_imei(app) -> None:
+     @app.route("/imei/report", methods=["POST"])
+     @login_required
+     def imei_report():
++        """门店自报一条。
++
++        两类行：
++        - 已建档行（`imei_todo.store_id` 有值）：只写自己店，**忽略** `target_store_id`（防改派）；
++        - 待建店池子行（`store_id IS NULL`）：读 `target_store_id`（代办店）→ 先抢
++          `imei_pool_lock` 再写自报，两者同一事务。**不判断任何日期/天数**（超期照常能办）。
++        """
+         imei = (request.form.get("imei") or "").strip()
+         action = (request.form.get("action") or "").strip()
+         biz_type = (request.form.get("biz_type") or "").strip()
+         note = (request.form.get("note") or "").strip()
++        target_raw = (request.form.get("target_store_id") or "").strip()
+         back = request.form.get("back") or url_for("imei_page")
+         if not back.startswith("/") or back.startswith("//"):
+             back = url_for("imei_page")
+@@ -458,13 +502,23 @@ def register_imei(app) -> None:
+             if row is None:
+                 flash("这条串码不在清单里，刷新后再试", "error")
+                 return redirect(back)
++            pool_row = None
+             if row["store_id"] is None:
+-                flash("这家店还没建账号，先补门店档案；这条不用门店报", "error")
+-                return redirect(back)
+-            store_id = int(row["store_id"])
+-            if not db.user_can_access_store(conn, g.user, store_id):
+-                # 写路径不静默落到别家店：宁可拒绝，也不能把结论记到别的店
+-                return Response("forbidden", status=403)
++                pool_row = db_imei.pool_open_row(conn, imei)
++                if pool_row is None:
++                    flash("这台不在待建店池子里（可能已办完或不在最新清单），刷新后再试", "error")
++                    return redirect(back)
++                store_id = _claim_target_store(conn, target_raw, back)
++                if store_id is None:
++                    return redirect(back)
++                if not db.user_can_access_store(conn, g.user, store_id):
++                    # 代办的店也必须是本人可写的店（admin=在营、city=本市、filler=绑定店）
++                    return Response("forbidden", status=403)
++            else:
++                store_id = int(row["store_id"])
++                if not db.user_can_access_store(conn, g.user, store_id):
++                    # 写路径不静默落到别家店：宁可拒绝，也不能把结论记到别的店
++                    return Response("forbidden", status=403)
+             upload = request.files.get("photo")
+             has_photo = upload is not None and bool(upload.filename)
+             # 送2G流量 / 顺差让利 系统没有记录：仅在报「已办」时先拦一道，别白存图片再报错
+@@ -488,22 +542,47 @@ def register_imei(app) -> None:
+                     flash(str(exc), "error")
+                     return redirect(back)
+             try:
+-                db_imei.add_report(
+-                    conn,
+-                    imei=imei,
+-                    store_id=store_id,
+-                    action=action,
+-                    biz_type=biz_type,
+-                    note=note,
+-                    photo=photo,
+-                    user_id=g.user["id"],
+-                )
++                if pool_row is not None:
++                    # 抢锁 → 自报：同一事务（add_report 传 begin=False，别二次 BEGIN IMMEDIATE）
++                    db_imei.claim_pool_row(
++                        conn,
++                        imei=imei,
++                        claim_store_id=store_id,
++                        action=action,
++                        user_id=g.user["id"],
++                    )
++                    report_id = db_imei.add_report(
++                        conn,
++                        imei=imei,
++                        store_id=store_id,
++                        action=action,
++                        biz_type=biz_type,
++                        note=note,
++                        photo=photo,
++                        user_id=g.user["id"],
++                        begin=False,
++                    )
++                    db_imei.attach_claim_report(conn, imei, report_id)
++                else:
++                    db_imei.add_report(
++                        conn,
++                        imei=imei,
++                        store_id=store_id,
++                        action=action,
++                        biz_type=biz_type,
++                        note=note,
++                        photo=photo,
++                        user_id=g.user["id"],
++                    )
+             except ValueError as exc:
+                 flash(str(exc), "error")
+                 return redirect(back)
+         norm_biz = db_imei.norm_biz_type(biz_type) if action == "已办" else ""
+         suffix = f" · {norm_biz}" if norm_biz else ""
+-        flash(f"已记下：{imei[-6:]} → {action}{suffix}", "ok")
++        if pool_row is not None:
++            flash(f"已记下：{imei[-6:]} → {action}{suffix}（待建店 · 本店代办）", "ok")
++        else:
++            flash(f"已记下：{imei[-6:]} → {action}{suffix}", "ok")
+         return redirect(back)
+ 
+     @app.route("/imei/mark", methods=["POST"])
+@@ -574,6 +653,8 @@ def register_imei(app) -> None:
+                 "时间",
+                 "客户类型",
+                 "手动激活日",
++                "原售出店",
++                "是否本店代办",
+             ]
+         )
+         for row in rows:
+@@ -592,6 +673,8 @@ def register_imei(app) -> None:
+                     row["created_at"],
+                     row["user_type"] if "user_type" in row.keys() else "",
+                     row["manual_activated_at"] if "manual_activated_at" in row.keys() else "",
++                    row["sold_store"] if "sold_store" in row.keys() else "",
++                    "是（其他店售出）" if row["claim_store_id"] else "否",
+                 ]
+             )
+         body = "\ufeff" + out.getvalue()
+@@ -709,16 +792,26 @@ def register_imei(app) -> None:
+         """
+         group_key = (request.args.get("by") or "store").strip()
+         one = (request.args.get("store") or "").strip()
++        tab = _pool_tab(request.args.get("tab", "stock"))
+         with db.get_db() as conn:
+             if not db_imei.user_in_imei_scope(conn, g.user):
+                 return Response("forbidden", status=403)
+-            rows = db_imei.pool_rows(conn, own_store=one) if one else []
+-            stores = db_imei.pool_summary(conn)
++            if tab == "unmapped":
++                # 待建店待办：不分店也能看全池（不按 scope 过滤），"按店"分组用 dispatch_store
++                rows = db_imei.pool_rows(conn, own_store=one, source="unmapped")
++                stores = db_imei.pool_summary(conn, source="unmapped")
++            else:
++                rows = db_imei.pool_rows(conn, own_store=one) if one else []
++                stores = db_imei.pool_summary(conn)
+             cards = db_imei.summary(conn, [s["id"] for s in accessible_stores(conn)])
++            target_stores = accessible_stores(conn)
+         groups: List[Dict[str, Any]] = []
+         by_key: Dict[str, Dict[str, Any]] = {}
+         for row in rows:
+-            key = (row["model"] or "未登记") if group_key == "model" else ""
++            if tab == "unmapped":
++                key = (row.get("dispatch_store") or "未登记") if group_key != "model" else (row["model"] or "未登记")
++            else:
++                key = (row["model"] or "未登记") if group_key == "model" else ""
+             group = by_key.get(key)
+             if group is None:
+                 group = {"key": key, "rows": []}
+@@ -735,6 +828,14 @@ def register_imei(app) -> None:
+             by=group_key,
+             total=total,
+             shown=len(rows),
++            tab=tab,
++            target_stores=target_stores,
++            actions=db_imei.ACTIONS,
++            biz_choices=db_imei.BIZ_CHOICES,
++            biz_other=db_imei.BIZ_OTHER,
++            needs_evidence=list(db_imei.NO_SYSTEM_EVIDENCE),
++            can_write=_can_write(g.user["role"]),
++            is_admin=g.user["role"] == "admin",
+         )
+ 
+     @app.route("/uploads/imei/<path:filename>")
+diff --git a/docs/changelog.md b/docs/changelog.md
+index 4438df2..eaa783e 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -6,6 +6,21 @@
+ 
+ ---
+ 
++## 2026-11-10
++- 串码待办 V0.3.70（P3 一期 · 待建店池子跨店代办）：
++  - 新增「待建店待办」视图：`/imei/pool?tab=unmapped`，对象是**已售但销售门店还没建账号**的机器（`seen=1 AND status='已售' AND store_id IS NULL AND 未办`），按 POS 销售店（`dispatch_store`）分组；`tab` 默认仍是 `stock`（在库待售），库存池查询/文案/行为一律不动
++  - **不设任何日期门**：超期机器照常可见、照常可提交，页面只在超期行上标「已过 7 天窗口」+ 小字「只要移动库里能查到，照常可以办」，按钮与正常行完全相同（不灰化、无二次确认、不要求经理确认）。7 天窗只保留算账/催办含义
++  - `data_flag`（数据标记）只展示、不筛选：带标记的行照样进池子
++  - 跨店代办：任何门店在池子里提交，结论记到**本店**名下。归属只记新表 `imei_pool_lock`（谁、何时、代办店、对应自报 id、释放时间/人），**不写回 `imei_todo.store_id`**——下份全量清单的 `DO UPDATE` 会把 `store_id` 覆盖回 POS 解析结果，写回等于白写
++  - 抢锁与写自报同一事务（`claim_pool_row` 内含 `BEGIN IMMEDIATE`，`add_report(begin=False)` 复用）；一台同时只能有一把未释放的锁（唯一索引 `uniq_imei_pool_lock_open` 兜底），后到的店收到「这台已被 XX 店在 HH:MM 办理」，只给店简称、不回显对方报告内容；同一家店重复提交幂等
++  - 释放锁只由管理员手动（`release_pool_lock`，非 admin `PermissionError`），只记 `released_at/released_by`，历史行不删、不自动回池
++  - 门店多账号（绑多家店 / 管理员）提交待建店行必须显式选「记到哪家店」，不静默落默认店；选了自己没权限的店 → 403
++  - 页头新增「待建店待办 N 台」（= `summary.pool_unmapped`，与 `unmapped` 同一谓词），`/imei` 页新增「本店代办（其他店售出）」折叠区 + 「＋本店代办 N 台」；`summary.claimed` 单独计代办，**不改 `reported` 口径**
++  - 自报导出（`/imei/export`）多「原售出店 / 是否本店代办」两列，代办那一票不会丢原店
++  - `import_rows` 加 `rule_ver` 参数（默认 2）；全量导入（`mark_seen=True`）禁止写 1（宽限只留给 2026-11-09 前存量，不能外溢）
++  - 待建店行**不进** `open/overdue/soon/pending/activated`（`summary` 的 scope 谓词天然排除 NULL），也不进 carryover 四 tab（rule_ver=2）——页头「逾期 0」与列表里超期行同时出现属预期，文案已写明
++- 店员有感：串码池多一个「待建店待办」视图，销售店没建账号的机器谁都能办、记在自己店名下；超期也能办，只多一个提示 chip。管理人员多看到「待建店待办 N 台」和「本店代办」区
++
+ ## 2026-11-09
+ - 串码待办 V0.3.69（管理员手动结转 + P2 三处遗留）：
+   - 「11-16 存量结转清单」新增「已结转」tab，管理员可对「宽限已过」的行**逐台或整批结转**：只往新表 `imei_carry_log` 追加一条审计快照（谁、何时、门店/机型/已售/剩余/清单状态/客户类型/数据标记/自报当时的值），**不删行、不改 `state` / `seen` / `remain_days` / `rule_ver`**，也不动 `updated_at`；结转后 `is_grace_row` 排除该行，门店页「宽限已过」chip 随之消失，但门店照旧看得见、照旧能补报
+diff --git a/tests/test_imei.py b/tests/test_imei.py
+index cc43247..6eecae2 100644
+--- a/tests/test_imei.py
++++ b/tests/test_imei.py
+@@ -249,7 +249,8 @@ def test_admin_export_reports(client):
+     body = resp.get_data().decode("utf-8-sig")
+     lines = body.strip().splitlines()
+     assert lines[0] == (
+-        "imei,门店,结论,业务类型,POS证据类型,类型一致性,核销结论,备注,截图,报人,时间,客户类型,手动激活日"
++        "imei,门店,结论,业务类型,POS证据类型,类型一致性,核销结论,备注,截图,报人,时间,"
++        "客户类型,手动激活日,原售出店,是否本店代办"
+     )
+     assert len(lines) == 2
+     assert "860000000000071" in lines[1] and "已办" in lines[1] and "受理单 B1" in lines[1]
+@@ -319,19 +320,29 @@ def test_taizhou_rows_are_skipped(client):
+         assert conn.execute("SELECT COUNT(*) FROM imei_todo").fetchone()[0] == 1
+ 
+ 
+-def test_unmapped_store_machine_cannot_be_reported(client):
+-    """待建店的机器没人能报：没有 store_id 就落不了账。"""
++def test_unmapped_store_machine_can_be_claimed(client):
++    """待建店的机器可以代办（V0.3.70）：结论记到本店，原清单 store_id 不写回。"""
+     _login(client)
+     _upload(client, _row("860000000000121", "不存在的店"))
+     _login(client, "alpha")
+     resp = client.post(
+         "/imei/report",
+-        data={"imei": "860000000000121", "action": "已办", "biz_type": "直降合约"},
++        data={
++            "imei": "860000000000121",
++            "action": "已办",
++            "biz_type": "直降合约",
++            "target_store_id": _store_id("store-alpha"),
++        },
+         follow_redirects=True,
+     )
+-    assert "还没建账号" in resp.get_data(as_text=True)
++    assert "本店代办" in resp.get_data(as_text=True)
+     with db.get_db() as conn:
+-        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 0
++        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 1
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 1
++        todo = conn.execute(
++            "SELECT store_id FROM imei_todo WHERE imei=?", ("860000000000121",)
++        ).fetchone()
++        assert todo["store_id"] is None
+ 
+ 
+ def test_stock_import_does_not_hide_sold_todo(client):
+@@ -516,6 +527,8 @@ def test_export_flags_pos_type_mismatch(client):
+         "时间",
+         "客户类型",
+         "手动激活日",
++        "原售出店",
++        "是否本店代办",
+     ]
+     by_imei = {line.split(",")[0]: line for line in lines[1:]}
+     mismatch = by_imei["860000000000211"].split(",")
+@@ -2207,3 +2220,441 @@ def test_grace_chip_and_label_follow_config(client, monkeypatch):
+     _login(client)
+     admin_page = client.get("/imei/carryover").get_data(as_text=True)
+     assert "宽限至 12-01" in admin_page and "11-16" not in admin_page
++
++
++# ---- P3 待建店池子跨店代办（一期） ----------------------------------------------
++
++FLAG_CSV_HEAD = "imei,store,model,sp,day,age,remain,stage,state,strength,evidence,data_flag\n"
++
++
++def _upload_flagged(client, *rows, asof="2026-11-02"):
++    body = BytesIO((FLAG_CSV_HEAD + "".join(r + "\n" for r in rows)).encode("utf-8"))
++    return client.post(
++        "/imei/import",
++        data={"csv_file": (body, "todo.csv"), "asof": asof},
++        content_type="multipart/form-data",
++        follow_redirects=True,
++    )
++
++
++def _pool_count(conn=None, flag_ok=True):
++    """池子行数：唯一口径，不设任何日期门。"""
++    with db.get_db() as c:
++        return c.execute(
++            """
++            WITH latest_r AS (
++              SELECT imei, action FROM imei_reports
++              WHERE id IN (SELECT MAX(id) FROM imei_reports GROUP BY imei)
++            )
++            SELECT COUNT(*) FROM imei_todo t
++            LEFT JOIN latest_r r ON r.imei = t.imei
++            WHERE t.seen=1 AND t.status='已售' AND t.store_id IS NULL
++              AND t.state NOT IN ('已办','已退货')
++              AND COALESCE(r.action,'') NOT IN ('已办','已退货')
++            """
++        ).fetchone()[0]
++
++
++def _claim(imei, store_id, *, action="已办", biz_type="直降合约"):
++    """数据层直接抢锁 + 写自报（与路由同顺序）。"""
++    with db.get_db() as conn:
++        res = db_imei.claim_pool_row(conn, imei=imei, claim_store_id=store_id, action=action)
++        rid = db_imei.add_report(
++            conn,
++            imei=imei,
++            store_id=store_id,
++            action=action,
++            biz_type=biz_type,
++            begin=False,
++        )
++        db_imei.attach_claim_report(conn, imei, rid)
++    return res, rid
++
++
++def test_import_rule_ver_param_defaults_to_2_and_accepts_1(client):
++    """rule_ver 是参数不是碰巧：新行默认 2；显式传 1 时写 1。"""
++    _login(client)
++    _upload(client, _row("860000000002001", "不存在的店A"))
++    with db.get_db() as conn:
++        assert (
++            conn.execute(
++                "SELECT rule_ver FROM imei_todo WHERE imei=?", ("860000000002001",)
++            ).fetchone()[0]
++            == 2
++        )
++        db_imei.import_rows(
++            conn,
++            (CSV_HEAD + _row("860000000002002", "不存在的店B") + "\n").encode("utf-8"),
++            "2026-11-02",
++            mark_seen=False,
++            rule_ver=1,
++        )
++        assert (
++            conn.execute(
++                "SELECT rule_ver FROM imei_todo WHERE imei=?", ("860000000002002",)
++            ).fetchone()[0]
++            == 1
++        )
++
++
++def test_import_does_not_downgrade_or_upgrade_rule_ver(client):
++    """重导同一 IMEI：老行 rule_ver 不变（UPSERT 不碰这一列）。"""
++    _login(client)
++    _upload(client, _row("860000000002011", ALPHA))
++    with db.get_db() as conn:
++        conn.execute("UPDATE imei_todo SET rule_ver=1 WHERE imei=?", ("860000000002011",))
++    _upload(client, _row("860000000002011", ALPHA))
++    with db.get_db() as conn:
++        assert (
++            conn.execute(
++                "SELECT rule_ver FROM imei_todo WHERE imei=?", ("860000000002011",)
++            ).fetchone()[0]
++            == 1
++        )
++
++
++def test_full_import_rejects_rule_ver_1(client):
++    """全量导入禁止 rule_ver=1：宽限只留给 2026-11-09 前的存量。"""
++    with db.get_db() as conn:
++        with pytest.raises(ValueError):
++            db_imei.import_rows(
++                conn,
++                (CSV_HEAD + _row("860000000002021", ALPHA) + "\n").encode("utf-8"),
++                "2026-11-02",
++                rule_ver=1,
++            )
++        assert conn.execute("SELECT COUNT(*) FROM imei_todo").fetchone()[0] == 0
++
++
++def test_unmapped_rows_keep_sold_day_and_count_as_overdue(client):
++    """待建店行：sold_day 不能为空；超窗的行 page 上有 overdue，但 summary 不算它。"""
++    _login(client)
++    # rule_ver=2 按售出日实时算（今天冻在 11-02）：10-25 售出 = 已 8 天，超 7 天窗
++    _upload(
++        client,
++        "860000000002031,不存在的店,Y600 Pro,小李,2026-10-25,8,-1,D7+,确认未办,无,",
++        _row("860000000002032", "不存在的店", remain=3),
++    )
++    with db.get_db() as conn:
++        rows = conn.execute(
++            "SELECT imei, sold_day FROM imei_todo WHERE store_id IS NULL ORDER BY imei"
++        ).fetchall()
++        assert len(rows) == 2 and all(r["sold_day"] for r in rows)
++        cards = db_imei.summary(conn, [_store_id()])
++        assert cards["unmapped"] == 2 and cards["pool_unmapped"] == 2
++        assert cards["pool"] == 0
++        assert cards["open"] == 0 and cards["overdue"] == 0
++        pool = db_imei.pool_rows(conn, source="unmapped")
++        assert {r["imei"] for r in pool} == {"860000000002031", "860000000002032"}
++        assert any(r["remain_eff"] < 0 for r in pool)
++
++
++def test_pool_unmapped_equals_unmapped_and_lists_every_open_row(client):
++    """pool_unmapped == unmapped == 池子行数；池子不设日期门（超期行一个不少）。"""
++    _login(client)
++    _upload(
++        client,
++        _row("860000000002041", "不存在的店甲", remain=-30),
++        _row("860000000002042", "不存在的店乙", remain=-2),
++        _row("860000000002043", "不存在的店乙", remain=5),
++    )
++    with db.get_db() as conn:
++        sid = [_store_id()]
++        cards = db_imei.summary(conn, sid)
++        assert cards["pool_unmapped"] == cards["unmapped"] == _pool_count()
++        assert cards["unmapped"] == 3
++        summary_sum = sum(r["n"] for r in db_imei.pool_summary(conn, source="unmapped"))
++        rows = db_imei.pool_rows(conn, source="unmapped")
++        assert summary_sum == len(rows) == cards["pool_unmapped"]
++
++
++def test_pool_unmapped_grouped_by_dispatch_store(client):
++    """已售行 own_store 全空，池子必须按 dispatch_store（POS 销售店）分组。"""
++    _login(client)
++    _upload(
++        client,
++        _row("860000000002051", "不存在的店甲"),
++        _row("860000000002052", "不存在的店甲"),
++        _row("860000000002053", "不存在的店乙"),
++    )
++    with db.get_db() as conn:
++        groups = db_imei.pool_summary(conn, source="unmapped")
++    assert sorted(g["dispatch_store"] for g in groups) == ["不存在的店乙", "不存在的店甲"]
++    assert {g["dispatch_store"]: g["n"] for g in groups} == {"不存在的店甲": 2, "不存在的店乙": 1}
++
++
++def test_pool_page_unmapped_tab_renders_overdue_rows_without_gate(client):
++    """池子页：超期行也在页面上，且按钮没 disabled、没有二次确认字段。"""
++    _login(client)
++    # rule_ver=2 的行按售出日实时算：10-21 售出的这台今天（冻在 11-02）remain=-5，属超期
++    old = "860000000002061,不存在的店,Y600 Pro,小李,2026-10-21,12,-5,D7+,确认未办,无,"
++    _upload(client, old, _row("860000000002062", "不存在的店", remain=2))
++    html = client.get(
++        "/imei/pool", query_string={"tab": "unmapped", "store": "不存在的店"}
++    ).get_data(as_text=True)
++    assert "860000000002061" in html and "860000000002062" in html
++    assert "已过 7 天窗口" in html
++    assert "照常可以办" in html
++    row_seg = [seg for seg in html.split("<tr") if "860000000002061" in seg]
++    assert row_seg
++    assert '<button type="submit">提交</button>' in row_seg[0]
++    assert "二次确认" not in row_seg[0] and "需确认" not in row_seg[0]
++
++
++def test_pool_unmapped_shows_data_flag_but_does_not_filter(client):
++    """data_flag 只展示：带标记的行仍在池子里。"""
++    _login(client)
++    _upload_flagged(
++        client,
++        "860000000002071,不存在的店,Y600 Pro,小李,2026-10-29,4,3,D3-6,确认未办,无,,去向不明",
++        "860000000002072,不存在的店,Y600 Pro,小李,2026-10-29,4,3,D3-6,确认未办,无,,台账无此串码",
++    )
++    with db.get_db() as conn:
++        pool = db_imei.pool_rows(conn, source="unmapped")
++    assert {r["imei"] for r in pool} == {"860000000002071", "860000000002072"}
++    assert {r["data_flag"] for r in pool} == {"去向不明", "台账无此串码"}
++    html = client.get("/imei/pool?tab=unmapped&store=不存在的店").get_data(as_text=True)
++    assert "去向不明" in html and "台账无此串码" in html
++    # 不带视图参数时默认还是「在库待售」，池子行不该漏进来
++    stock = client.get("/imei/pool").get_data(as_text=True)
++    assert "860000000002071" not in stock
++
++
++def test_pool_claim_writes_lock_and_keeps_todo_store_null(client):
++    """代办：锁 + 自报各一行；imei_todo.store_id 仍 NULL；summary.claimed=1。"""
++    _login(client)
++    _upload(client, _row("860000000002081", "不存在的店"))
++    sid = _store_id()
++    res, rid = _claim("860000000002081", sid)
++    assert res["own"] is False and rid > 0
++    with db.get_db() as conn:
++        lock = conn.execute(
++            "SELECT * FROM imei_pool_lock WHERE imei=?", ("860000000002081",)
++        ).fetchone()
++        assert lock["claim_store_id"] == sid and lock["report_id"] == rid
++        assert (
++            conn.execute(
++                "SELECT store_id FROM imei_todo WHERE imei=?", ("860000000002081",)
++            ).fetchone()[0]
++            is None
++        )
++        cards = db_imei.summary(conn, [sid])
++        assert cards["claimed"] == 1
++        assert cards["reported"] == 0  # reported 口径不变（只算已建档门店），代办单独计 claimed
++        assert cards["unmapped"] == 0
++        claims = db_imei.pool_claims(conn, [sid])
++        assert [c["imei"] for c in claims] == ["860000000002081"]
++        assert claims[0]["dispatch_store"] == "不存在的店"
++
++
++def test_pool_claim_same_store_is_idempotent_other_store_conflicts(client):
++    """同店重复抢 = 幂等；别家店再抢 → ValueError，且不产生第二条自报。"""
++    _login(client)
++    _upload(client, _row("860000000002091", "不存在的店"))
++    sid_a, sid_b = _store_id("store-alpha"), _store_id("store-beta")
++    _claim("860000000002091", sid_a)
++    with db.get_db() as conn:
++        again = db_imei.claim_pool_row(conn, imei="860000000002091", claim_store_id=sid_a)
++        assert again["own"] is True
++        with pytest.raises(ValueError):
++            db_imei.claim_pool_row(conn, imei="860000000002091", claim_store_id=sid_b)
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 1
++        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 1
++
++
++def test_pool_claim_concurrent_only_one_wins(tmp_db):
++    """并发两台店抢同一台：唯一索引兜底，1 成功 1 冲突。"""
++    with db.get_db() as conn:
++        conn.execute(
++            """
++            INSERT INTO imei_todo(imei, status, store_id, sold_store, own_store,
++                dispatch_store, model, sold_day, age_days, remain_days, stage, state,
++                asof, rule_ver, seen, updated_at)
++            VALUES ('860000000002101', '已售', NULL, '不存在的店', '', '不存在的店',
++                'Y600 Pro', '2026-10-29', 4, 3, 'D3-6', '确认未办', '2026-11-02', 2, 1,
++                '2026-11-02 09:00:00')
++            """
++        )
++    sid_a, sid_b = _store_id("store-alpha"), _store_id("store-beta")
++    results = []
++    import threading
++
++    def worker(sid):
++        conn = db.connect()
++        try:
++            db_imei.claim_pool_row(conn, imei="860000000002101", claim_store_id=sid)
++            conn.commit()
++            results.append("ok")
++        except ValueError:
++            conn.rollback()
++            results.append("conflict")
++        finally:
++            conn.close()
++
++    threads = [threading.Thread(target=worker, args=(s,)) for s in (sid_a, sid_b)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert sorted(results) == ["conflict", "ok"]
++    with db.get_db() as conn:
++        assert conn.execute(
++            "SELECT COUNT(*) FROM imei_pool_lock WHERE imei=?", ("860000000002101",)
++        ).fetchone()[0] == 1
++
++
++def test_pool_claim_routes_multi_store_requires_target(client):
++    """多家店的账号不选 target_store_id → 提示重选，不静默落默认店。"""
++    with db.get_db() as conn:
++        db.create_user(
++            conn,
++            username="multi",
++            display_name="多店店员",
++            pin="123456",
++            role="filler",
++            store_ids=[_store_id("store-alpha"), _store_id("store-beta")],
++            scope="",
++        )
++        conn.execute("UPDATE users SET must_change_pin=0 WHERE username='multi'")
++    _login(client)
++    _upload(client, _row("860000000002111", "不存在的店"))
++    _login(client, "multi")
++    resp = client.post(
++        "/imei/report",
++        data={"imei": "860000000002111", "action": "已办", "biz_type": "直降合约"},
++        follow_redirects=True,
++    )
++    assert "选「本店代办」" in resp.get_data(as_text=True)
++    with db.get_db() as conn:
++        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 0
++
++    ok = client.post(
++        "/imei/report",
++        data={
++            "imei": "860000000002111",
++            "action": "已办",
++            "biz_type": "直降合约",
++            "target_store_id": _store_id("store-beta"),
++        },
++        follow_redirects=True,
++    )
++    assert "本店代办" in ok.get_data(as_text=True)
++    with db.get_db() as conn:
++        assert (
++            conn.execute(
++                "SELECT store_id FROM imei_reports WHERE imei=?", ("860000000002111",)
++            ).fetchone()[0]
++            == _store_id("store-beta")
++        )
++
++
++def test_pool_claim_target_store_without_permission_is_403(client):
++    """选了自己没权限的店 → 403，不落库。"""
++    _login(client)
++    _upload(client, _row("860000000002121", "不存在的店"))
++    _login(client, "alpha")
++    resp = client.post(
++        "/imei/report",
++        data={
++            "imei": "860000000002121",
++            "action": "已办",
++            "biz_type": "直降合约",
++            "target_store_id": _store_id("store-beta"),
++        },
++    )
++    assert resp.status_code == 403
++    with db.get_db() as conn:
++        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 0
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 0
++
++
++def test_pool_claim_readonly_cannot_write(client):
++    """只读账号不能在池子里代办。"""
++    _make_readonly()
++    _login(client)
++    _upload(client, _row("860000000002131", "不存在的店"))
++    _login(client, "dz_a")
++    resp = client.post(
++        "/imei/report",
++        data={
++            "imei": "860000000002131",
++            "action": "已办",
++            "biz_type": "直降合约",
++            "target_store_id": _store_id(),
++        },
++        follow_redirects=True,
++    )
++    assert "只读账号只能看" in resp.get_data(as_text=True)
++    with db.get_db() as conn:
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 0
++
++
++def test_pool_claim_overdue_row_can_be_submitted_via_form(client):
++    """超期池子行用正常表单提交（不带任何确认字段）→ 抢锁 + 自报。"""
++    _login(client)
++    _upload(client, _row("860000000002141", "不存在的店", remain=-9))
++    _login(client, "alpha")
++    sid = _store_id()
++    with db.get_db() as conn:
++        assert db_imei.pool_open_row(conn, "860000000002141")["remain_days"] == -9
++    resp = client.post(
++        "/imei/report",
++        data={
++            "imei": "860000000002141",
++            "action": "已办",
++            "biz_type": "直降合约",
++            "target_store_id": sid,
++        },
++        follow_redirects=True,
++    )
++    assert "本店代办" in resp.get_data(as_text=True)
++    with db.get_db() as conn:
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 1
++        assert conn.execute("SELECT COUNT(*) FROM imei_reports").fetchone()[0] == 1
++
++
++def test_release_pool_lock_admin_only_keeps_history(client):
++    """释放锁只记 released_at，不删行；非 admin 禁止。"""
++    _login(client)
++    _upload(client, _row("860000000002151", "不存在的店"))
++    sid = _store_id()
++    with db.get_db() as conn:
++        db_imei.claim_pool_row(conn, imei="860000000002151", claim_store_id=sid)
++    with db.get_db() as conn:
++        with pytest.raises(PermissionError):
++            db_imei.release_pool_lock(conn, imei="860000000002151", is_admin=False)
++        db_imei.release_pool_lock(conn, imei="860000000002151", is_admin=True, user_id=1)
++        row = conn.execute(
++            "SELECT released_at, released_by FROM imei_pool_lock WHERE imei=?",
++            ("860000000002151",),
++        ).fetchone()
++        assert row["released_at"] and row["released_by"] == 1
++        # 释放后可以重新抢，历史行不删
++        db_imei.claim_pool_row(conn, imei="860000000002151", claim_store_id=_store_id("store-beta"))
++        assert conn.execute("SELECT COUNT(*) FROM imei_pool_lock").fetchone()[0] == 2
++
++
++def test_carryover_excludes_pool_rows(client, monkeypatch):
++    """池子行是 rule_ver=2 → 不进 carryover 四 tab（导入前后四数不变）。"""
++    _freeze_after_grace(monkeypatch)
++    _login(client)
++    with db.get_db() as conn:
++        sid = [_store_id()]
++        before = {s: len(db_imei.carryover_rows(conn, sid, scope=s)) for s in ("all", "lost", "grace", "carried")}
++        counts_before = conn.execute("SELECT COUNT(*) FROM imei_todo").fetchone()[0]
++    _upload(client, _row("860000000002161", "不存在的店", remain=-7), asof="2026-11-17")
++    with db.get_db() as conn:
++        after = {s: len(db_imei.carryover_rows(conn, sid, scope=s)) for s in ("all", "lost", "grace", "carried")}
++        assert conn.execute("SELECT COUNT(*) FROM imei_todo").fetchone()[0] == counts_before + 1
++    assert before == after
++
++
++def test_report_export_has_claim_columns(client):
++    """自报导出带「原售出店 / 是否本店代办」，代办那一票不丢原店。"""
++    _login(client)
++    _upload(client, _row("860000000002171", "不存在的店"))
++    _claim("860000000002171", _store_id())
++    body = client.get("/imei/export").get_data().decode("utf-8-sig")
++    head, line = body.strip().splitlines()
++    assert head.endswith("原售出店,是否本店代办")
++    assert "不存在的店" in line and "是（其他店售出）" in line

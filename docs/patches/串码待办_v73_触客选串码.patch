@@ -1,0 +1,239 @@
+diff --git a/app/db_imei.py b/app/db_imei.py
+index 8990074..47f36fb 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -448,6 +448,44 @@ def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str,
+     return dict(rows[0])
+ 
+ 
++def pool_picker(
++    conn: sqlite3.Connection, store_name: str = "", limit: int = 120
++) -> List[Dict[str, Any]]:
++    """触客页「顺差串码」下拉候选：**本店库存登记的在库顺差机**。
++
++    为什么只给本店：池子是南通共享池，A 店可以卖 B 店库存的机器，但门店最常卖的
++    还是自己店里那几台；把 900 多台全塞进下拉，手机端没法用。要卖别家的机器，
++    照旧填尾号 6 位（服务端按 IMEI 模糊查，全池都能命中）。
++    """
++    ensure(conn)
++    if not store_name:
++        return []
++    rows = conn.execute(
++        f"""
++        SELECT t.imei, t.model, t.own_store
++        FROM imei_todo t
++        WHERE t.seen=1 AND t.status=?
++          AND {no_live_decl_sql()}
++          AND t.own_store=?
++        ORDER BY t.model, t.imei
++        LIMIT ?
++        """,
++        (STATUS_STOCK, store_name, int(limit)),
++    ).fetchall()
++    out: List[Dict[str, Any]] = []
++    for row in rows:
++        imei = str(row["imei"])
++        out.append(
++            {
++                "imei": imei,
++                "model": str(row["model"] or ""),
++                # 下拉里给「尾号 · 机型」，店员按机器上的尾号就能对上
++                "label": f"{imei[-6:]} · {row['model'] or '未登记机型'}",
++            }
++        )
++    return out
++
++
+ def ensure(conn: sqlite3.Connection) -> None:
+     # 不用 executescript：sqlite3.executescript 会先发隐式 COMMIT，若外层正握着写事务会被提前提交；
+     # 先只读查 sqlite_master / table_info，表与索引齐备时零 DDL 执行、零表结构锁。
+diff --git a/app/deal.py b/app/deal.py
+index bb47b42..58cf803 100644
+--- a/app/deal.py
++++ b/app/deal.py
+@@ -90,7 +90,11 @@ def form_values(raw: Mapping[str, str] | None = None, *, posted: bool = False) -
+         "hall_query": raw.get("hall_query") or default_on,
+         "recommend": (raw.get("recommend") or "").strip(),
+         "closed": raw.get("closed") or "0",
+-        "imei": (raw.get("imei") or "").strip()[:32],
++        # 下拉选中优先，其次手填串码：两处都给时以手填为准（门店要卖别店机器得手填）
++        "imei": (
++            (raw.get("imei") or "").strip()
++            or (raw.get("imei_pick") or "").strip()
++        )[:32],
+         "student": raw.get("student") or "0",
+         "show_phone": raw.get("show_phone") or "0",
+         "opener": (raw.get("opener") or "").strip(),
+diff --git a/app/templates/deal.html b/app/templates/deal.html
+index d1d3a3d..201b93f 100644
+--- a/app/templates/deal.html
++++ b/app/templates/deal.html
+@@ -42,11 +42,22 @@
+       </p>
+       <p>
+         <label>顺差串码<small class="muted">（可空）</small></label>
++        {% if imei_options %}
++        <select name="imei_pick" title="选本店在库的顺差机；也可以在下面填尾号搜全池">
++          <option value="">— 不关联 / 手填尾号 —</option>
++          {% for o in imei_options %}
++          <option value="{{ o.imei }}" {% if form.imei == o.imei %}selected{% endif %}>{{ o.label }}</option>
++          {% endfor %}
++        </select>
++        <span class="muted">本店库存里还有 {{ imei_options|length }} 台在库顺差机</span>
++        {% endif %}
+         <input name="imei" value="{{ form.imei }}" inputmode="numeric" pattern="[0-9]{6,20}" maxlength="20"
+                title="填全 15 位或后 6 位；只在顺差池子里找得到才记"
+-               placeholder="尾号 6 位或完整串码，不填不影响成交" autocomplete="off">
++               placeholder="{{ '卖别店的机器？填尾号 6 位或完整串码' if imei_options else '尾号 6 位或完整串码，不填不影响成交' }}" autocomplete="off">
+         {% if form.imei %}
+         <span class="muted">已关联 {{ form.imei }}{% if form.imei_model %} · {{ form.imei_model }}{% endif %}</span>
++        {% elif imei_options %}
++        <span class="muted">上面选一台，或这里填尾号；填了才记 100 元让利垫资（待核）</span>
+         {% else %}
+         <span class="muted">填了才记 100 元让利垫资（待核）</span>
+         {% endif %}
+diff --git a/app/views_daily.py b/app/views_daily.py
+index af8baff..3ac8d36 100644
+--- a/app/views_daily.py
++++ b/app/views_daily.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from datetime import timedelta
++from typing import Any, Dict, List
+ 
+ from flask import (
+     Response,
+@@ -254,6 +255,10 @@ def register_daily(app) -> None:
+             text = ""
+             today_d = db.today_local()
+             editable = True
++            # 触客页「顺差串码」下拉：本店库存登记的在库顺差机（只读，不写库）
++            imei_options: List[Dict[str, Any]] = []
++            if editable and db_imei.user_in_imei_scope(conn, g.user):
++                imei_options = db_imei.pool_picker(conn, str(store["name"] or ""))
+             if request.method == "GET":
+                 raw_deal_id = request.args.get("deal_id") or ""
+                 edit_id = parse_int(raw_deal_id, None)
+@@ -364,6 +369,7 @@ def register_daily(app) -> None:
+                 store=store,
+                 stores=stores,
+                 form=values,
++                imei_options=imei_options,
+                 deal_text=text,
+                 is_admin=g.user["role"] == "admin",
+                 mine_today=mine_today,
+diff --git a/docs/changelog.md b/docs/changelog.md
+index 37b282f..affe613 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -7,6 +7,13 @@
+ ---
+ 
+ ## 2026-11-10
++- 触客选串码 V0.4.03（库存顺差机导入 + 触客页直接选）：
++  - 库存串码明细（`库存串码明细报表_*.xlsx`，只取「市=南通市 且 串码标签=移动顺差」）可以导进池子：走库存模式，按库存登记门店归集，**泰州不收**
++  - 触客页「顺差串码」从「只能手填尾号」变成**下拉直接选**：列出**本店库存登记的在库顺差机**，显示「尾号 6 位 · 机型」；选中一台就不用手打串码
++  - 卖别店的机器（南通共享池）照旧手填尾号 6 位或完整串码，服务端按 IMEI 模糊查全池；两处都填时**以手填为准**
++  - 下拉只给本店，是为了手机端能用：南通池子上千台，全塞进 select 没法选
++  - 选中后照旧生成 100 元让利垫资「待核」，确认前不进任何合计
++
+ - 串码待办 V0.4.02（导入默认改增量）：
+   - **导入默认改成「增量」**：`import_rows(mark_seen=False, ...)` 变成默认。只写本次清单里的机器，**清单外的行一律不动**
+   - 为什么要改：日更清单只带已建档门店，原来默认为「全量快照」，会先 `UPDATE ... SET seen=0 WHERE status='已售'` 再把清单里的标回来 —— 56 台已建档店的在跟机器会从门店视图整体消失（2026-11-10 在生产库副本上实测：门店可见 78 → 0）
+diff --git a/tests/test_decl.py b/tests/test_decl.py
+index eca4b29..810406f 100644
+--- a/tests/test_decl.py
++++ b/tests/test_decl.py
+@@ -325,3 +325,91 @@ def test_imei_auto_rows_are_locked(client):
+             )
+         with pytest.raises(ValueError):
+             db.delete_advance(conn, int(adv["id"]), sid, user_id=1)
++
++
++def test_deal_picker_lists_only_own_stock(client):
++    """触客页下拉只给**本店库存登记**的在库顺差机（900 多台全塞进去手机端没法用）。"""
++    own = "示例市甲街vivo体验店"
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"861000000000001,{own},S60元气版,小李,2026-11-01,移动顺差\n"
++                f"861000000000002,{own},Y600 Pro,小李,2026-11-01,移动顺差\n"
++                "861000000000003,示例市乙街vivo专卖店,X500 Pro,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++        opts = db_imei.pool_picker(conn, own)
++        assert {o["imei"] for o in opts} == {"861000000000001", "861000000000002"}
++        assert all(o["label"].startswith(o["imei"][-6:]) for o in opts)
++    page = client.get("/deal").get_data(as_text=True)
++    assert "本店库存里还有 2 台在库顺差机" in page
++    assert "861000000000001" in page
++    assert "861000000000003" not in page  # 别店的机器不进下拉，但可手填尾号
++
++
++def test_deal_picker_selection_creates_pending(client):
++    """下拉选一台保存 → 生成待核垫资；选完再手填尾号时以手填为准。"""
++    own = "示例市甲街vivo体验店"
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"861000000000011,{own},S60元气版,小李,2026-11-01,移动顺差\n"
++                f"861000000000012,{own},Y600 Pro,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++    resp = client.post(
++        "/deal",
++        data={
++            "store_id": _store_id(),
++            "model": "S60元气版",
++            "phone": "15500000099",
++            "closed": "1",
++            "imei_pick": "861000000000011",
++            "note": "客户看中元气版",
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    assert "已记让利垫资待核".encode() in resp.data
++    with db.get_db() as conn:
++        decl = conn.execute("SELECT imei, state FROM imei_decl").fetchone()
++        assert decl["imei"] == "861000000000011" and decl["state"] == db_decl.DECL_PENDING
++
++
++def test_deal_picker_hand_tail_wins_when_both_given(client):
++    """下拉和责任田都填时，手填优先（门店卖别店机器要靠手填尾号）。"""
++    _login(client)
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                "861000000000021,示例市甲街vivo体验店,S60,小李,2026-11-01,移动顺差\n"
++                "861000000000022,示例市乙街vivo专卖店,Y600,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++    resp = client.post(
++        "/deal",
++        data={
++            "store_id": _store_id(),
++            "model": "Y600",
++            "phone": "15500000098",
++            "closed": "1",
++            "imei_pick": "861000000000021",
++            "imei": "000022",  # 尾号命中乙店那台
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    with db.get_db() as conn:
++        decl = conn.execute("SELECT imei FROM imei_decl").fetchone()
++        assert decl["imei"] == "861000000000022"

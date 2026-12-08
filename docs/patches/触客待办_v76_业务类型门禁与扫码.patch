@@ -1,0 +1,1311 @@
+From 38349d346804c2497ca9d11cfcb99206d5b4cd04 Mon Sep 17 00:00:00 2001
+From: kofwj <kofwangj@gmail.com>
+Date: Wed, 11 Nov 2026 06:52:18 +0800
+Subject: [PATCH] =?UTF-8?q?V0.4.06:=20=E8=A7=A6=E5=AE=A2=E5=A1=AB=E6=8A=A5?=
+ =?UTF-8?q?=E5=8A=A0=E3=80=8C=E5=8A=9E=E7=90=86=E7=9A=84=E7=BB=88=E7=AB=AF?=
+ =?UTF-8?q?=E4=B8=9A=E5=8A=A1=E3=80=8D=E9=97=A8=E7=A6=81=20+=20=E4=B8=B2?=
+ =?UTF-8?q?=E7=A0=81=E6=9F=A5=E8=AF=A2/=E6=89=AB=E4=B8=80=E6=89=AB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 触客表单新增 biz_type 下拉；只有选「顺差让利」才进待核垫资，
+  AI手机合约/直降合约/送2G流量/其他/没选 → rebate_cents=0、直接「已确认」，
+  仍占唯一索引（照样出池、照样防重复卖），但不进待核队列、不落垫资行
+- imei_decl 与 deal_posts 各加 biz_type 列（懒建表 + PRAGMA 补列，老库自动升级）
+- sync_deal 串码没变时按类型就地重算；类型没变则一个字不动（保住档位快照口径）
+- 新接口 GET /imei/lookup?q= （尾号 6 位 / 机型关键字，只返回池中机器，限 20 条）
+- 触客页加串码查询框 + 扫一扫（BarcodeDetector + getUserMedia，不支持时提示手填）
+- Permissions-Policy camera=(self)；触客记录/待核页/导出补「业务」列
+- 自报「已办」同样出池：钱只看业务类型
+
+测试 488 passed；ruff / mypy 干净
+---
+ app/db_deals.py                    |  29 +++-
+ app/db_decl.py                     | 119 ++++++++++++++--
+ app/db_imei.py                     |  46 ++++++
+ app/db_schema.py                   |   9 +-
+ app/deal.py                        |   3 +
+ app/static/app.css                 |  29 ++++
+ app/templates/advance_pending.html |   2 +
+ app/templates/deal.html            | 202 ++++++++++++++++++++++++--
+ app/templates/deal_records.html    |   2 +
+ app/views_daily.py                 |  19 ++-
+ app/views_imei.py                  |  44 +++++-
+ app/web.py                         |   3 +-
+ tests/test_deal.py                 |   5 +-
+ tests/test_decl.py                 | 221 ++++++++++++++++++++++++++++-
+ 14 files changed, 687 insertions(+), 46 deletions(-)
+
+diff --git a/app/db_deals.py b/app/db_deals.py
+index ea8e3d2..7ce29d4 100644
+--- a/app/db_deals.py
++++ b/app/db_deals.py
+@@ -23,6 +23,7 @@ def _deal_payload(
+     note: str,
+     text: str,
+     imei: str = "",
++    biz_type: str = "",
+ ) -> Dict[str, Any]:
+     return {
+         "user_id": user_id,
+@@ -37,6 +38,7 @@ def _deal_payload(
+         "note": (note or "").strip()[:1000],
+         "text": (text or "").strip()[:2000],
+         "imei": (imei or "").strip()[:32],
++        "biz_type": (biz_type or "").strip()[:20],
+         "updated_at": _now(),
+     }
+ 
+@@ -54,6 +56,7 @@ _DEAL_SNAPSHOT_FIELDS = (
+     "note",
+     "text",
+     "imei",
++    "biz_type",
+ )
+ 
+ 
+@@ -130,6 +133,7 @@ def _sync_decl(
+     closed: bool,
+     day: date,
+     user_id: int,
++    biz_type: str = "",
+ ) -> Dict[str, Any]:
+     """成交与「顺差声明/待核垫资」同生同死（同一事务内调用）。
+ 
+@@ -145,6 +149,7 @@ def _sync_decl(
+         imei=imei,
+         closed=bool(closed),
+         biz_date=day,
++        biz_type=biz_type,
+         user_id=int(user_id),
+         own_store=_own_store_of(conn, imei),
+     ))
+@@ -166,6 +171,7 @@ def record_deal_post(
+     note: str = "",
+     text: str = "",
+     imei: str = "",
++    biz_type: str = "",
+     deal_id: Optional[int] = None,
+     biz_date: Optional[date] = None,
+ ) -> int:
+@@ -184,6 +190,7 @@ def record_deal_post(
+         note=note,
+         text=text,
+         imei=imei,
++        biz_type=biz_type,
+     )
+     existing_id = None
+     existing_row = None
+@@ -218,7 +225,8 @@ def record_deal_post(
+             UPDATE deal_posts
+             SET user_id=:user_id, updated_at=:updated_at, closed=:closed, model=:model,
+                 phone=:phone, spend=:spend, hall_query=:hall_query, recommend=:recommend,
+-                student=:student, opener=:opener, note=:note, text=:text, imei=:imei
++                student=:student, opener=:opener, note=:note, text=:text, imei=:imei,
++                biz_type=:biz_type
+             WHERE id=:id
+             """,
+             {**payload, "id": existing_id},
+@@ -233,16 +241,25 @@ def record_deal_post(
+             before=before,
+             after=after,
+         )
+-        _sync_decl(conn, store_id=store_id, deal_id=existing_id, imei=payload["imei"],
+-                   closed=bool(closed), day=day, user_id=user_id)
++        _sync_decl(
++            conn,
++            store_id=store_id,
++            deal_id=existing_id,
++            imei=payload["imei"],
++            closed=bool(closed),
++            day=day,
++            user_id=user_id,
++            biz_type=payload["biz_type"],
++        )
+         return existing_id
+     cur = conn.execute(
+         """
+         INSERT INTO deal_posts(
+             store_id, user_id, created_at, updated_at, biz_date, closed, model,
+-            phone, spend, hall_query, recommend, student, opener, note, text, imei
++            phone, spend, hall_query, recommend, student, opener, note, text, imei,
++            biz_type
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             store_id,
+@@ -261,6 +278,7 @@ def record_deal_post(
+             payload["note"],
+             payload["text"],
+             payload["imei"],
++            payload["biz_type"],
+         ),
+     )
+     new_id = require_lastrowid(cur)
+@@ -282,6 +300,7 @@ def record_deal_post(
+         closed=bool(closed),
+         day=day,
+         user_id=user_id,
++        biz_type=payload["biz_type"],
+     )
+     return new_id
+ 
+diff --git a/app/db_decl.py b/app/db_decl.py
+index a61fadc..5725dda 100644
+--- a/app/db_decl.py
++++ b/app/db_decl.py
+@@ -40,9 +40,12 @@ DECL_STATES = (DECL_PENDING, DECL_CONFIRMED, DECL_VOID)
+ SRC_DEAL = "deal"
+ SRC_REPORT = "report"
+ 
+-# 触发垫资的业务类型：只有「顺差让利」是购机让利垫资。
+-# AI手机合约 / 直降合约 / 送2G流量 只闭环待办，不产生购机让利垫资（口径见实施计划 §1）。
++# 触发垫资的业务类型：只有明确选了「顺差让利」才记购机让利垫资。
++# AI手机合约 / 直降合约 / 送2G流量 / 其他 / 没选 都只闭环待办（占声明=出池），不记钱
++# （口径见实施计划 §1）。
+ REBATE_BIZ = "顺差让利"
++BIZ_OTHER = "其他"
++BIZ_SET = ("AI手机合约", "直降合约", "顺差让利", "送2G流量")
+ 
+ # 让利档位（分）。默认 100 元/台，管理员可在设置页改。
+ DEFAULT_REBATE_CENTS = 10000
+@@ -58,6 +61,7 @@ _SCHEMA_STMTS = (
+         deal_id INTEGER,
+         report_id INTEGER,
+         src TEXT NOT NULL DEFAULT 'deal',
++        biz_type TEXT NOT NULL DEFAULT '',
+         biz_date TEXT NOT NULL,
+         rebate_cents INTEGER NOT NULL DEFAULT 0,
+         state TEXT NOT NULL DEFAULT '待核',
+@@ -78,6 +82,30 @@ _SCHEMA_STMTS = (
+ _SCHEMA_OBJECTS = ("imei_decl", "uniq_imei_decl_live", "idx_imei_decl_queue", "idx_imei_decl_advance")
+ 
+ 
++
++_ADDED_COLUMNS = {
++    # V0.4.06：这一单办的终端业务类型。老库补上后老数据是 ''。
++    "biz_type": "TEXT NOT NULL DEFAULT ''",
++}
++
++
++def norm_biz(value: Any) -> str:
++    """业务类型归一：只留已知取值，其余（含 ``None`` / 空）一律当空串。
++
++    空 = 没选（V0.4.06 之前的老单也没有这一栏）。空**不**算顺差让利：
++    只有明确选了才记钱——少记一笔能补，多记一笔要冲账。
++    """
++    text = str(value or "").strip()
++    if text in BIZ_SET:
++        return text
++    return BIZ_OTHER if text == BIZ_OTHER else ""
++
++
++def biz_gets_rebate(biz_type: Any) -> bool:
++    """这一单要不要生成让利垫资：只有明确选了「顺差让利」。"""
++    return norm_biz(biz_type) == REBATE_BIZ
++
++
+ def ensure(conn: sqlite3.Connection) -> None:
+     """懒建声明表（与 imei_todo / aux_queries 同款做法，不写迁移号）。"""
+     existing = {
+@@ -91,6 +119,11 @@ def ensure(conn: sqlite3.Connection) -> None:
+     if len(existing) < len(_SCHEMA_OBJECTS):
+         for stmt in _SCHEMA_STMTS:
+             conn.execute(stmt)
++    # 老库补列（表是懒建的，V0.4.05 之前的库没有 biz_type）
++    have = {str(r[1]) for r in conn.execute("PRAGMA table_info(imei_decl)")}
++    for name, decl in _ADDED_COLUMNS.items():
++        if name not in have:
++            conn.execute(f"ALTER TABLE imei_decl ADD COLUMN {name} {decl}")
+ 
+ 
+ def live_decl_sql(alias: str = "t") -> str:
+@@ -146,19 +179,27 @@ def _insert_decl(
+     store_id: int,
+     own_store: str,
+     src: str,
++    biz_type: str,
+     biz_date: date,
+     rebate: int,
+     deal_id: Optional[int],
+     report_id: Optional[int],
+     user_id: Optional[int],
+ ) -> int:
++    """落一条声明。
++
++    钱的判定只有一处：``rebate > 0`` 才进「待核」（== 明确选了顺差让利）；
++    其他业务类型 ``rebate=0`` 直接落「已确认」——**照样占唯一索引 = 照样出池**，
++    但不进待核队列、不发钱、不落垫资行。
++    """
++    state = DECL_PENDING if int(rebate) > 0 else DECL_CONFIRMED
+     cur = conn.execute(
+         """
+         INSERT INTO imei_decl(
+-            imei, store_id, own_store, deal_id, report_id, src, biz_date,
+-            rebate_cents, state, user_id, created_at
++            imei, store_id, own_store, deal_id, report_id, src, biz_type, biz_date,
++            rebate_cents, state, advance_id, confirmed_by, confirmed_at, user_id, created_at
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+         """,
+         (
+             str(imei).strip(),
+@@ -167,9 +208,12 @@ def _insert_decl(
+             int(deal_id) if deal_id else None,
+             int(report_id) if report_id else None,
+             src,
++            norm_biz(biz_type),
+             biz_date.isoformat(),
+             int(rebate),
+-            DECL_PENDING,
++            state,
++            int(user_id) if (state == DECL_CONFIRMED and user_id) else None,
++            _now() if state == DECL_CONFIRMED else "",
+             int(user_id) if user_id else None,
+             _now(),
+         ),
+@@ -185,12 +229,17 @@ def create_from_deal(
+     own_store: str = "",
+     deal_id: int,
+     biz_date: date,
++    biz_type: str = "",
+     user_id: Optional[int] = None,
+ ) -> Dict[str, Any]:
+-    """触客成交生成（或复用）一条待核垫资声明。
++    """触客成交生成（或复用）一条声明。
++
++    业务类型是唯一门禁：``biz_type == "顺差让利"`` 才 ``rebate_cents=档位 / 待核``；
++    其他类型 ``rebate_cents=0 / 已确认``——照样占唯一索引（= 照样出池、照样防重），
++    但不进待核队列、不发钱。
+ 
+     返回值给页面提示用：
+-    - ``{"created": True, "decl_id": N, "rebate_cents": M}`` 新建；
++    - ``{"created": True, "decl_id": N, "rebate_cents": M}`` 新建（M=0 表示不记钱）；
+     - ``{"created": False, "reason": "declared", "owner": "某店"}`` 这台已被别家声明卖出，
+       **不报错、不影响触客保存**（触客条数是 KPI，不能因为串码撞了就丢）；
+     - ``{"created": False, "reason": "duplicate"}`` 本单已经有一条有效声明（重复提交）。
+@@ -209,13 +258,14 @@ def create_from_deal(
+         ).fetchone()
+         who = (owner["short_name"] or owner["name"] or "") if owner else ""
+         return {"created": False, "reason": "declared", "owner": who}
+-    rebate = rebate_cents(conn)
++    rebate = rebate_cents(conn) if biz_gets_rebate(biz_type) else 0
+     decl_id = _insert_decl(
+         conn,
+         imei=imei,
+         store_id=store_id,
+         own_store=own_store,
+         src=SRC_DEAL,
++        biz_type=biz_type,
+         biz_date=biz_date,
+         rebate=rebate,
+         deal_id=deal_id,
+@@ -233,10 +283,12 @@ def create_from_report(
+     own_store: str = "",
+     report_id: int,
+     biz_date: Optional[date] = None,
++    biz_type: str = "",
+     user_id: Optional[int] = None,
+ ) -> Dict[str, Any]:
+     """串码待办自报「已办 + 顺差让利」生成待核垫资（兜底路）。
+ 
++    钱口径与触客同一条门禁（``biz_gets_rebate``），不另写一套。
+     已经由成交闭环的机器不再生成第二条（幂等返回 ``duplicate``），
+     门店看到的是「已由成交闭环」，不是报错。
+     """
+@@ -247,13 +299,14 @@ def create_from_report(
+     cur = live_decl(conn, imei)
+     if cur is not None:
+         return {"created": False, "reason": "duplicate", "decl_id": int(cur["id"])}
+-    rebate = rebate_cents(conn)
++    rebate = rebate_cents(conn) if biz_gets_rebate(biz_type) else 0
+     decl_id = _insert_decl(
+         conn,
+         imei=imei,
+         store_id=store_id,
+         own_store=own_store,
+         src=SRC_REPORT,
++        biz_type=biz_type,
+         biz_date=biz_date or today_local(),
+         rebate=rebate,
+         deal_id=None,
+@@ -347,6 +400,40 @@ def void_by_deal(
+     return n
+ 
+ 
++def _retype_decl(conn: sqlite3.Connection, row: sqlite3.Row, biz_type: str) -> None:
++    """串码没变、只改了业务类型：改声明里的类型。
++
++    **类型没变就一个字都不动**——同店改个号码/备注也会走这里，若无条件重算，
++    管理员月中调档就会把已有待核的金额改掉，破坏「生成时快照」的口径。
++
++    金额什么时候能被改：只有**钱还没落进 ``advance_posts``** 时——
++    待核（``rebate>0`` 快照还没兑现）和「没记钱的已确认」（``rebate=0``）都算。
++    已确认**且金额 > 0** 的机器钱已经在垫资表里了，只改类型文字、不回头动账。
++    """
++    biz = norm_biz(biz_type)
++    if biz == str(row["biz_type"] or ""):
++        return
++    state = str(row["state"] or "")
++    rebate_old = int(row["rebate_cents"] or 0)
++    if state == DECL_CONFIRMED and rebate_old > 0:
++        conn.execute("UPDATE imei_decl SET biz_type=? WHERE id=?", (biz, int(row["id"])))
++        return
++    rebate = rebate_cents(conn) if biz_gets_rebate(biz) else 0
++    next_state = DECL_PENDING if rebate > 0 else DECL_CONFIRMED
++    conn.execute(
++        "UPDATE imei_decl SET biz_type=?, rebate_cents=?, state=?, "
++        "confirmed_by=?, confirmed_at=? WHERE id=?",
++        (
++            biz,
++            int(rebate),
++            next_state,
++            int(row["user_id"] or 0) if next_state == DECL_CONFIRMED else None,
++            _now() if next_state == DECL_CONFIRMED else "",
++            int(row["id"]),
++        ),
++    )
++
++
+ def sync_deal(
+     conn: sqlite3.Connection,
+     *,
+@@ -355,6 +442,7 @@ def sync_deal(
+     imei: str,
+     closed: bool,
+     biz_date: date,
++    biz_type: str = "",
+     user_id: Optional[int] = None,
+     own_store: str = "",
+ ) -> Dict[str, Any]:
+@@ -362,6 +450,7 @@ def sync_deal(
+ 
+     调用方是 ``record_deal_post``（同一个 ``BEGIN IMMEDIATE`` 事务内），
+     所以触客与声明同生同死，不会只写一半。
++    串码没变但业务类型改了 → 就地改类型（待核的重算金额，已确认的只改文字）。
+     """
+     ensure(conn)
+     imei = str(imei or "").strip()
+@@ -372,6 +461,7 @@ def sync_deal(
+     for row in rows:
+         same = bool(closed) and str(row["imei"]) == imei
+         if same:
++            _retype_decl(conn, row, biz_type)
+             kept += 1
+             continue
+         void_decl(
+@@ -391,6 +481,7 @@ def sync_deal(
+         own_store=own_store,
+         deal_id=deal_id,
+         biz_date=biz_date,
++        biz_type=biz_type,
+         user_id=user_id,
+     )
+ 
+@@ -521,13 +612,17 @@ def summary(conn: sqlite3.Connection, store_ids: Optional[Sequence[int]] = None)
+ 
+ 
+ def confirmed_totals(conn: sqlite3.Connection, start: date, end: date) -> Dict[str, Any]:
+-    """区间内已确认的笔数与快照金额（对账用，不读垫资表）。"""
++    """区间内已确认**且有金额**的笔数与快照金额（对账用，不读垫资表）。
++
++    ``rebate_cents > 0`` 是必须的：非顺差让利的单子落「已确认」但金额为 0，
++    那是「已办」的标记，不是钱。
++    """
+     ensure(conn)
+     row = conn.execute(
+         """
+         SELECT COUNT(*) AS n, SUM(rebate_cents) AS cents
+         FROM imei_decl
+-        WHERE state=? AND biz_date>=? AND biz_date<=?
++        WHERE state=? AND rebate_cents>0 AND biz_date>=? AND biz_date<=?
+         """,
+         (DECL_CONFIRMED, start.isoformat(), end.isoformat()),
+     ).fetchone()
+diff --git a/app/db_imei.py b/app/db_imei.py
+index fcc8da9..a444569 100644
+--- a/app/db_imei.py
++++ b/app/db_imei.py
+@@ -471,6 +471,52 @@ def find_stock_imei(conn: sqlite3.Connection, query: str) -> Optional[Dict[str,
+     return dict(rows[0])
+ 
+ 
++def search_pool(
++    conn: sqlite3.Connection,
++    query: str,
++    *,
++    limit: int = 20,
++) -> List[Dict[str, Any]]:
++    """触客页串码查询框：按串码尾号 / 机型关键字搜池子里的在库顺差机。
++
++    与 ``find_stock_imei`` 的口径完全一致（`未售 + seen=1 + 无有效声明`），
++    只是这里**返回多条**给下拉/列表用，而那边要求唯一命中。
++
++    不按门店过滤：南通是共享池，A 店可以卖 B 店库存的机器，页面上标出
++    「库存登记店」让门店自己判断要不要跑一趟。要给下拉用请查完再按
++    ``own_store`` 过滤，别在这里写死。
++    """
++    ensure(conn)
++    q = re.sub(r"\s+", "", str(query or ""))
++    if not q:
++        return []
++    params: List[Any] = [STATUS_STOCK]
++    if q.isdigit():
++        # 串码只认数字：全 15 位或后 6 位都命中，短于 6 位不给做模糊搜索
++        if len(q) < 6:
++            return []
++        where = "t.imei LIKE ?"
++        params.append(f"%{q}")
++    else:
++        # 非数字当成机型关键字（门店常按「S60」找机器）
++        where = "t.model LIKE ?"
++        params.append(f"%{q}%")
++    params.append(int(limit))
++    rows = conn.execute(
++        f"""
++        SELECT t.imei, t.model, t.own_store, t.dispatch_store, t.asof
++        FROM imei_todo t
++        WHERE t.seen=1 AND t.status=?
++          AND {no_live_decl_sql()}
++          AND {where}
++        ORDER BY t.own_store, t.imei
++        LIMIT ?
++        """,
++        params,
++    ).fetchall()
++    return [dict(row) for row in rows]
++
++
+ def open_transfer_sql(alias: str = "t", direction: str = "in") -> str:
+     """「这台有一条**还在生效**的调拨」的 SQL 片段（唯一来源）。
+ 
+diff --git a/app/db_schema.py b/app/db_schema.py
+index 5a1a448..5997608 100644
+--- a/app/db_schema.py
++++ b/app/db_schema.py
+@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS deal_posts (
+     opener TEXT NOT NULL DEFAULT '',
+     note TEXT NOT NULL DEFAULT '',
+     text TEXT NOT NULL DEFAULT '',
+-    imei TEXT NOT NULL DEFAULT ''
++    imei TEXT NOT NULL DEFAULT '',
++    biz_type TEXT NOT NULL DEFAULT ''
+ );
+ CREATE INDEX IF NOT EXISTS idx_deal_posts_store_date ON deal_posts(store_id, biz_date);
+ 
+@@ -351,6 +352,9 @@ _DEAL_POST_EXTRA_COLUMNS = {
+     "text": "ALTER TABLE deal_posts ADD COLUMN text TEXT NOT NULL DEFAULT ''",
+     # V0.4.01：成交时选的顺差串码。空 = 这单没关联顺差机，行为与以前完全一致。
+     "imei": "ALTER TABLE deal_posts ADD COLUMN imei TEXT NOT NULL DEFAULT ''",
++    # V0.4.06：这一单办的终端业务（顺差让利 / AI手机合约 / 直降合约 / 送2G流量 / 其他）。
++    # 只有「顺差让利」产生购机让利垫资；空 = 没选（不记钱）。
++    "biz_type": "ALTER TABLE deal_posts ADD COLUMN biz_type TEXT NOT NULL DEFAULT ''",
+ }
+ 
+ def _apply_new_columns(conn: sqlite3.Connection, statements: Dict[str, str], cols: set) -> None:
+@@ -392,7 +396,8 @@ def _ensure_deal_posts(conn: sqlite3.Connection) -> None:
+             opener TEXT NOT NULL DEFAULT '',
+             note TEXT NOT NULL DEFAULT '',
+             text TEXT NOT NULL DEFAULT '',
+-            imei TEXT NOT NULL DEFAULT ''
++            imei TEXT NOT NULL DEFAULT '',
++            biz_type TEXT NOT NULL DEFAULT ''
+         )
+         """
+     )
+diff --git a/app/deal.py b/app/deal.py
+index 58cf803..e005d48 100644
+--- a/app/deal.py
++++ b/app/deal.py
+@@ -99,6 +99,8 @@ def form_values(raw: Mapping[str, str] | None = None, *, posted: bool = False) -
+         "show_phone": raw.get("show_phone") or "0",
+         "opener": (raw.get("opener") or "").strip(),
+         "note": (raw.get("note") or "").strip(),
++        # 办理的终端业务：只有「顺差让利」进垫资，其他类型只闭环待办
++        "biz_type": (raw.get("biz_type") or "").strip()[:20],
+         "deal_id": (raw.get("deal_id") or "").strip(),
+     }
+ 
+@@ -115,5 +117,6 @@ def form_from_row(row) -> dict:
+         "show_phone": "0",
+         "opener": row["opener"] or "",
+         "note": row["note"] or "",
++        "biz_type": (row["biz_type"] or "") if "biz_type" in row.keys() else "",
+         "deal_id": str(row["id"]),
+     }
+diff --git a/app/static/app.css b/app/static/app.css
+index 06257ce..6d0ecee 100644
+--- a/app/static/app.css
++++ b/app/static/app.css
+@@ -2051,6 +2051,35 @@ table.board-table td { text-align: left; vertical-align: middle; }
+   grid-column: 1 / -1;
+ }
+ .deal-flags .check { margin: 0; }
++/* 串码查询 + 扫一扫（V0.4.06）：查询行、命中列表、摄像头预览 */
++.imei-find {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr) auto auto;
++  gap: 6px;
++  margin-top: 6px;
++}
++.imei-find input { min-width: 0; }
++.imei-find button { height: 36px; padding: 0 12px; white-space: nowrap; }
++.imei-found { font-size: 12px; color: var(--muted); }
++.imei-found.empty { color: #b45309; }
++.imei-found-list { display: grid; gap: 4px; margin-top: 6px; }
++.imei-found-item {
++  display: grid;
++  gap: 2px;
++  text-align: left;
++  padding: 8px 10px;
++  border: 1px solid var(--line);
++  border-radius: 8px;
++  background: #fafafa;
++  color: var(--ink);
++  font-weight: 400;
++  height: auto;
++}
++.imei-found-item:hover { background: var(--accent-soft); }
++.imei-found-item strong { font-size: 13px; letter-spacing: 0.4px; }
++.imei-found-item .muted { font-size: 11px; }
++.imei-cam { display: grid; gap: 6px; margin-top: 6px; }
++.imei-cam video { width: 100%; max-height: 220px; border-radius: 8px; background: #000; }
+ .deal-page #dealShot { margin: 0; }
+ .deal-page #dealText { min-height: 180px; }
+ .deal-log { margin: 0; }
+diff --git a/app/templates/advance_pending.html b/app/templates/advance_pending.html
+index 269616e..f7f4a87 100644
+--- a/app/templates/advance_pending.html
++++ b/app/templates/advance_pending.html
+@@ -45,6 +45,7 @@
+             <th class="left">串码</th>
+             <th class="left">机型</th>
+             <th class="left">号码</th>
++            <th class="left">业务</th>
+             <th class="left">来源</th>
+             <th>金额</th>
+           </tr>
+@@ -58,6 +59,7 @@
+             <td class="left"><code>{{ r.imei }}</code></td>
+             <td class="left">{{ r.model or r.deal_model or '—' }}</td>
+             <td class="left">{{ r.phone|mask_phone if r.phone else '—' }}</td>
++            <td class="left">{{ r.biz_type or '顺差让利' }}</td>
+             <td class="left">{{ '触客成交' if r.src == 'deal' else '门店自报' }}</td>
+             <td>{{ '%.2f'|format(r.rebate) }}</td>
+           </tr>
+diff --git a/app/templates/deal.html b/app/templates/deal.html
+index 72a6cb4..058610b 100644
+--- a/app/templates/deal.html
++++ b/app/templates/deal.html
+@@ -40,27 +40,50 @@
+         <label>号码</label>
+         <input name="phone" value="{{ form.phone }}" inputmode="numeric" pattern="[0-9]{11}" maxlength="11" title="请输入11位手机号" placeholder="11位手机号" autocomplete="off">
+       </p>
++      <p>
++        <label>办理的终端业务</label>
++        <select name="biz_type" id="bizType" title="只有「顺差让利」进让利垫资">
++          <option value="">— 没办 / 未选 —</option>
++          {% for b in biz_choices %}
++          <option value="{{ b }}" {% if form.biz_type == b %}selected{% endif %}>{{ b }}</option>
++          {% endfor %}
++        </select>
++        <span class="muted" id="bizHint">只有选「顺差让利」才记让利垫资</span>
++      </p>
+       <p>
+         <label>顺差串码<small class="muted">（可空）</small></label>
+         {% if imei_options %}
+-        <select name="imei_pick" id="imeiPick" title="选本店在库的顺差机；也可以在下面填尾号搜全池">
+-          <option value="" data-model="">— 不关联 / 手填尾号 —</option>
++        <select name="imei_pick" id="imeiPick" title="选本店在库的顺差机">
++          <option value="" data-model="">— 本店在库顺差机（{{ imei_options|length }} 台）—</option>
+           {% for o in imei_options %}
+           <option value="{{ o.imei }}" data-model="{{ o.model }}" {% if form.imei == o.imei %}selected{% endif %}>{{ o.imei }}</option>
+           {% endfor %}
+         </select>
+         <span class="muted">本店库存里还有 {{ imei_options|length }} 台在库顺差机</span>
+         {% endif %}
+-        <input name="imei" value="{{ form.imei }}" inputmode="numeric" pattern="[0-9]{6,20}" maxlength="20"
++        <input name="imei" id="imeiInput" value="{{ form.imei }}" inputmode="numeric" maxlength="20"
+                title="填全 15 位或后 6 位；只在顺差池子里找得到才记"
+-               placeholder="{{ '卖别店的机器？填尾号 6 位或完整串码' if imei_options else '尾号 6 位或完整串码，不填不影响成交' }}" autocomplete="off">
+-        {% if form.imei %}
+-        <span class="muted">已关联 {{ form.imei }}{% if form.imei_model %} · {{ form.imei_model }}{% endif %}</span>
+-        {% elif imei_options %}
+-        <span class="muted">上面选一台，或这里填尾号；填了才记 100 元让利垫资（待核）</span>
+-        {% else %}
+-        <span class="muted">填了才记 100 元让利垫资（待核）</span>
+-        {% endif %}
++               placeholder="尾号 6 位或完整串码，不填不影响成交" autocomplete="off">
++        <div class="imei-find">
++          <input name="imei_q" id="imeiQuery" maxlength="24" autocomplete="off"
++                 placeholder="查串码尾号 / 机型关键字">
++          <button type="button" class="btn ghost" id="imeiFindBtn">查询</button>
++          <button type="button" class="btn ghost" id="imeiScanBtn" title="扫机器标签或包装盒上的条码">扫一扫</button>
++        </div>
++        <div class="imei-found" id="imeiFound" aria-live="polite"></div>
++        <div class="imei-cam" id="imeiCam" hidden>
++          <video id="imeiVideo" playsinline muted></video>
++          <button type="button" class="btn ghost" id="imeiScanStop">关掉摄像头</button>
++        </div>
++        <span class="muted" id="imeiHint">
++          {%- if form.imei -%}
++          已关联 {{ form.imei }}{% if form.imei_model %} · {{ form.imei_model }}{% endif %}
++          {%- elif imei_options -%}
++          上面选一台、或查尾号 / 扫一下；选「顺差让利」时填了才记让利垫资
++          {%- else -%}
++          填了才记让利垫资（待核），没办顺差让利可以不填
++          {%- endif -%}
++        </span>
+       </p>
+       <p>
+         <label>消费</label>
+@@ -98,6 +121,7 @@
+     <div class="deal-grid">
+       <p><label>机型</label><span>{{ form.model or '—' }}</span></p>
+       <p><label>号码</label><span>{{ form.phone or '—' }}</span></p>
++      <p><label>办理的终端业务</label><span>{{ form.biz_type or '—' }}</span></p>
+       <p><label>顺差串码</label><span>{{ form.imei or '—' }}</span></p>
+       <p><label>消费</label><span>{{ form.spend or '—' }}</span></p>
+       <p><label>推荐套餐</label><span>{{ form.recommend or '—' }}</span></p>
+@@ -153,6 +177,162 @@ window.addEventListener('DOMContentLoaded', copyDeal);
+     }
+   });
+ })();
++
++// 串码查询 + 扫一扫：查到的机器点一下就填进「顺差串码」，机型回填到「机型」栏。
++// 服务端只认池子里还在的那台，这里查不到就是查不到，不做本地兜底猜测。
++(function () {
++  var input = document.getElementById('imeiInput');
++  var queryInput = document.getElementById('imeiQuery');
++  var findBtn = document.getElementById('imeiFindBtn');
++  var scanBtn = document.getElementById('imeiScanBtn');
++  var foundBox = document.getElementById('imeiFound');
++  var hint = document.getElementById('imeiHint');
++  var cam = document.getElementById('imeiCam');
++  var video = document.getElementById('imeiVideo');
++  var stopBtn = document.getElementById('imeiScanStop');
++  if (!input || !queryInput || !foundBox) { return; }
++  var form = input.form;
++  var modelInput = form ? form.querySelector('input[name=model]') : null;
++  var bizSel = document.getElementById('bizType');
++  var stream = null;
++  var timer = null;
++
++  function setHint(text) {
++    if (hint) { hint.textContent = text; }
++  }
++
++  function clearFound() {
++    foundBox.textContent = '';
++    foundBox.classList.remove('empty');
++  }
++
++  // 选中一台：填串码、带出机型，把「查」框也同步成这台尾号，方便复核
++  function pickRow(row) {
++    input.value = row.imei;
++    if (modelInput && row.model) { modelInput.value = row.model; }
++    queryInput.value = row.tail || row.imei.slice(-6);
++    setHint('已关联 ' + row.imei + (row.model ? ' · ' + row.model : '')
++      + (row.own_store ? ' · 库存登记：' + row.own_store : ''));
++    foundBox.textContent = '';
++    foundBox.classList.remove('empty');
++  }
++
++  function renderRows(rows, q) {
++    foundBox.textContent = '';
++    if (!rows.length) {
++      foundBox.classList.add('empty');
++      foundBox.textContent = '池子里没有「' + q + '」这台（可能已卖出，或不在最新库存清单）。'
++        + '照旧可以保存触客，只是这台不记让利垫资。';
++      return;
++    }
++    var list = document.createElement('div');
++    list.className = 'imei-found-list';
++    rows.forEach(function (row) {
++      var btn = document.createElement('button');
++      btn.type = 'button';
++      btn.className = 'imei-found-item';
++      var main = document.createElement('strong');
++      main.textContent = row.imei;
++      var sub = document.createElement('span');
++      sub.className = 'muted';
++      sub.textContent = (row.model || '未登记机型') + (row.own_store ? ' · ' + row.own_store : '');
++      btn.appendChild(main);
++      btn.appendChild(sub);
++      btn.addEventListener('click', function () { pickRow(row); });
++      list.appendChild(btn);
++    });
++    foundBox.appendChild(list);
++  }
++
++  function lookup(q, autoPick) {
++    q = (q || '').trim();
++    if (!q) {
++      foundBox.textContent = '先填串码尾号（至少 6 位）或机型关键字。';
++      foundBox.classList.add('empty');
++      return;
++    }
++    clearFound();
++    foundBox.textContent = '查询中…';
++    fetch('{{ url_for("imei_lookup") }}?q=' + encodeURIComponent(q), { credentials: 'same-origin' })
++      .then(function (r) { return r.json(); })
++      .then(function (data) {
++        var rows = (data && data.rows) || [];
++        if (autoPick && rows.length === 1) { renderRows(rows, q); pickRow(rows[0]); return; }
++        renderRows(rows, q);
++      })
++      .catch(function () {
++        foundBox.classList.add('empty');
++        foundBox.textContent = '查询失败（网络或权限问题），可以直接手填串码。';
++      });
++  }
++
++  findBtn && findBtn.addEventListener('click', function () { lookup(queryInput.value, false); });
++  queryInput.addEventListener('keydown', function (ev) {
++    if (ev.key === 'Enter') { ev.preventDefault(); lookup(queryInput.value, false); }
++  });
++  // 手填满 6 位以上数字就自动查一次，省一次点击（手机端少一步）
++  input.addEventListener('blur', function () {
++    var v = input.value.trim();
++    if (/^\d{6,20}$/.test(v)) { lookup(v, false); }
++  });
++
++  function stopScan() {
++    if (timer) { clearInterval(timer); timer = null; }
++    if (stream) {
++      stream.getTracks().forEach(function (t) { t.stop(); });
++      stream = null;
++    }
++    if (cam) { cam.hidden = true; }
++  }
++  stopBtn && stopBtn.addEventListener('click', stopScan);
++
++  // 扫一扫：优先用浏览器自带的 BarcodeDetector（安卓 Chrome 都有）。
++  // iOS Safari 目前没有，此时明确提示手填，不做假按钮。
++  scanBtn && scanBtn.addEventListener('click', function () {
++    var hasDetector = 'BarcodeDetector' in window;
++    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !hasDetector) {
++      setHint('这台手机/浏览器不支持扫一扫（建议用安卓 Chrome），请直接填串码尾号。');
++      queryInput.focus();
++      return;
++    }
++    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
++      .then(function (s) {
++        stream = s;
++        video.srcObject = s;
++        video.play();
++        cam.hidden = false;
++        setHint('把机器标签上的串码条码对准摄像头…');
++        var detector = new window.BarcodeDetector({ formats: ['code_128', 'code_39', 'ean_13', 'qr_code'] });
++        timer = setInterval(function () {
++          detector.detect(video).then(function (codes) {
++            if (!codes || !codes.length) { return; }
++            var raw = (codes[0].rawValue || '').replace(/\D/g, '');
++            if (!raw) { return; }
++            stopScan();
++            queryInput.value = raw;
++            lookup(raw, true);
++          }).catch(function () { /* 单帧识别失败不停，继续等下一帧 */ });
++        }, 400);
++      })
++      .catch(function () {
++        stopScan();
++        setHint('打不开摄像头（可检查浏览器是否允许）。请直接填串码尾号。');
++      });
++  });
++
++  // 业务类型：选顺差让利才提示进垫资；选其他就明说「不记垫资」，避免门店误会
++  if (bizSel) {
++    bizSel.addEventListener('change', function () {
++      if (bizSel.value === '顺差让利') {
++        setHint('顺差让利：填了串码会记让利垫资（待核）。');
++      } else if (bizSel.value) {
++        setHint('「' + bizSel.value + '」不记让利垫资，填了串码只把这台标成已办。');
++      } else {
++        setHint('没选业务类型就不记垫资。');
++      }
++    });
++  }
++})();
+ {% endif %}
+ </script>
+ {% endblock %}
+diff --git a/app/templates/deal_records.html b/app/templates/deal_records.html
+index acc0d6d..bb5e5ab 100644
+--- a/app/templates/deal_records.html
++++ b/app/templates/deal_records.html
+@@ -51,6 +51,7 @@
+           {% if is_admin %}<th class="left">门店</th>{% endif %}
+           <th class="left">机型</th>
+           <th class="left">号码</th>
++          <th class="left">业务</th>
+           <th>消费</th>
+           <th class="left">荐</th>
+           <th class="left">开口</th>
+@@ -67,6 +68,7 @@
+           {% if is_admin %}<td class="left">{{ row_store_name }}</td>{% endif %}
+           <td class="left"><a href="{{ url_for('deal_page', store_id=row_store_id, deal_id=r.id) }}">{{ r.model or '—' }}</a></td>
+           <td class="left">{{ r.phone|mask_phone if r.phone else '—' }}</td>
++          <td class="left">{{ r.biz_type or '—' }}</td>
+           <td>{{ r.spend or '—' }}</td>
+           <td class="left">{{ r.recommend or '—' }}</td>
+           <td class="left">{{ r.opener or r.submitter_name or '—' }}</td>
+diff --git a/app/views_daily.py b/app/views_daily.py
+index 52d7301..7025b5e 100644
+--- a/app/views_daily.py
++++ b/app/views_daily.py
+@@ -297,6 +297,7 @@ def register_daily(app) -> None:
+                 # 成交时填了串码：只认池子里还在的那台（尾号 6 位也认）。
+                 # 池子里没有就不记垫资，但触客照常保存——条数是 KPI，不能因为串码丢记录。
+                 raw_imei = (values.get("imei") or "").strip()
++                biz_type = db_decl.norm_biz(values.get("biz_type") or "")
+                 # 下拉选的（没手填串码）→ 机型和颜色一律按串码台账回填到「机型」那栏
+                 picked_from_list = bool(
+                     (request.form.get("imei_pick") or "").strip() and not raw_imei
+@@ -304,9 +305,10 @@ def register_daily(app) -> None:
+                 if raw_imei:
+                     found = db_imei.find_stock_imei(conn, raw_imei)
+                     if found is None:
++                        suffix = "，也不会记让利垫资" if db_decl.biz_gets_rebate(biz_type) else ""
+                         flash(
+                             f"池子里没有「{raw_imei}」这台（可能已卖出或不在最新清单），"
+-                            "这条触客照常保存，但不会记让利垫资",
++                            f"这条触客照常保存{suffix}",
+                             "warn",
+                         )
+                         values["imei"] = ""
+@@ -335,6 +337,7 @@ def register_daily(app) -> None:
+                         note=values["note"],
+                         text=text,
+                         imei=values.get("imei", ""),
++                        biz_type=biz_type,
+                         deal_id=deal_id_int,
+                         biz_date=today_d,
+                     )
+@@ -348,14 +351,20 @@ def register_daily(app) -> None:
+                 editable = True
+                 if values.get("imei"):
+                     decl = db_decl.deal_decl(conn, saved_id)
+-                    if decl is not None:
++                    if decl is None:
++                        flash("这台串码已被别家声明卖出，本条触客照常记，但没生成垫资", "warn")
++                    elif int(decl["rebate_cents"] or 0) > 0:
+                         flash(
+                             "已记让利垫资待核 "
+                             f"{db_decl.cents_text(decl['rebate_cents'])} 元（管理员确认后进兑付）",
+                             "ok",
+                         )
+                     else:
+-                        flash("这台串码已被别家声明卖出，本条触客照常记，但没生成垫资", "warn")
++                        flash(
++                            f"已记「{decl['biz_type'] or '其他'}」，这台串码出池；"
++                            "这种业务不记让利垫资",
++                            "ok",
++                        )
+                 # 先提交放写锁，企微播报的网络调用不拖住其他店保存
+                 conn.commit()
+                 from . import wecom
+@@ -374,6 +383,7 @@ def register_daily(app) -> None:
+                 stores=stores,
+                 form=values,
+                 imei_options=imei_options,
++                biz_choices=db_decl.BIZ_SET + (db_decl.BIZ_OTHER,),
+                 deal_text=text,
+                 is_admin=g.user["role"] == "admin",
+                 mine_today=mine_today,
+@@ -472,13 +482,14 @@ def register_daily(app) -> None:
+         start = today_d - timedelta(days=days_int - 1)
+         with db.get_db() as conn:
+             rows = db.list_all_deal_posts(conn, start, today_d)
+-        header = ["日期", "门店", "机型", "号码", "消费", "推荐套餐", "开口/导购", "结果", "备注"]
++        header = ["日期", "门店", "机型", "号码", "办理的终端业务", "消费", "推荐套餐", "开口/导购", "结果", "备注"]
+         data_rows = [
+             [
+                 (r["biz_date"] or ""),
+                 r["store_short"] or r["store_name"] or "",
+                 r["model"] or "",
+                 r["phone"] or "",
++                (r["biz_type"] or "") if "biz_type" in r.keys() else "",
+                 r["spend"] or "",
+                 r["recommend"] or "",
+                 r["opener"] or r["submitter_name"] or "",
+diff --git a/app/views_imei.py b/app/views_imei.py
+index 6506b96..a6667a2 100644
+--- a/app/views_imei.py
++++ b/app/views_imei.py
+@@ -20,6 +20,7 @@ from flask import (
+     Response,
+     flash,
+     g,
++    jsonify,
+     redirect,
+     render_template,
+     request,
+@@ -502,6 +503,36 @@ def register_imei(app) -> None:
+             today_iso=db.today_local().isoformat(),
+         )
+ 
++    @app.route("/imei/lookup")
++    @login_required
++    def imei_lookup():
++        """串码查询（触客页查询框 / 扫一扫用）：按尾号或机型关键字找池子里的机器。
++
++        只读、只返回池子里还在的（`未售 + seen=1 + 无有效声明`），
++        所以扫到一台已经卖掉的机器会返回空列表 —— 页面提示「池子里没有」，
++        不会把已售机器又拉回来卖一次。
++        """
++        q = (request.args.get("q") or "").strip()
++        with db.get_db() as conn:
++            if not db_imei.user_in_imei_scope(conn, g.user):
++                return jsonify({"ok": False, "error": "forbidden", "rows": []}), 403
++            rows = db_imei.search_pool(conn, q) if q else []
++        return jsonify(
++            {
++                "ok": True,
++                "q": q,
++                "rows": [
++                    {
++                        "imei": str(r["imei"]),
++                        "model": str(r["model"] or ""),
++                        "own_store": str(r["own_store"] or ""),
++                        "tail": str(r["imei"])[-6:],
++                    }
++                    for r in rows
++                ],
++            }
++        )
++
+     @app.route("/imei/transfer", methods=["POST"])
+     @login_required
+     def imei_transfer_post():
+@@ -667,18 +698,17 @@ def register_imei(app) -> None:
+                         photo=photo,
+                         user_id=g.user["id"],
+                     )
+-                # 自报「已办 + 顺差让利」= 兜底路：与触客成交汇到同一个出口，
+-                # 生成同一条待核垫资。已有声明就幂等返回，门店看到的是「已由成交闭环」。
+-                if (
+-                    action == "已办"
+-                    and db_imei.norm_biz_type(biz_type) == db_decl.REBATE_BIZ
+-                ):
++                # 自报「已办」= 这台有结论了 → 落一条声明（占唯一索引 = 出池）。
++                # 钱只看业务类型：顺差让利 → 待核垫资；其他类型 → 金额 0、直接「已确认」。
++                # 与触客成交汇到同一个出口；已有声明就幂等返回，门店看到的是「已由成交闭环」。
++                if action == "已办":
+                     decl = db_decl.create_from_report(
+                         conn,
+                         imei=imei,
+                         store_id=store_id,
+                         own_store=str(row["own_store"] or ""),
+                         report_id=report_id,
++                        biz_type=biz_type,
+                         user_id=g.user["id"],
+                     )
+                     decl_note = decl
+@@ -687,7 +717,7 @@ def register_imei(app) -> None:
+                 return redirect(back)
+         norm_biz = db_imei.norm_biz_type(biz_type) if action == "已办" else ""
+         suffix = f" · {norm_biz}" if norm_biz else ""
+-        if decl_note and decl_note.get("created"):
++        if decl_note and decl_note.get("created") and int(decl_note.get("rebate_cents") or 0) > 0:
+             suffix += f" · 已记让利垫资待核 {db_decl.cents_text(decl_note['rebate_cents'])} 元"
+         if pool_row is not None:
+             flash(f"已记下：{imei[-6:]} → {action}{suffix}（待建店 · 本店代办）", "ok")
+diff --git a/app/web.py b/app/web.py
+index 4e6e09b..7e5daeb 100644
+--- a/app/web.py
++++ b/app/web.py
+@@ -117,7 +117,8 @@ def create_app(*, testing: bool = False) -> Flask:
+         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+         resp.headers["Referrer-Policy"] = "same-origin"
+         resp.headers["Content-Security-Policy"] = _SECURITY_CSP
+-        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
++        # camera=(self)：触客页「扫一扫」读串码要用本机摄像头；mic/geo 仍全程关闭
++        resp.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+         if request.endpoint != "static":
+             resp.headers["Cache-Control"] = "no-store"
+         return resp
+diff --git a/tests/test_deal.py b/tests/test_deal.py
+index b57483d..e120c04 100644
+--- a/tests/test_deal.py
++++ b/tests/test_deal.py
+@@ -208,7 +208,10 @@ def test_admin_exports_all_stores_deal_csv(client):
+     ws = wb.active
+     assert ws.title == "触客记录"
+     header = [c.value for c in ws[1]]
+-    assert header == ["日期", "门店", "机型", "号码", "消费", "推荐套餐", "开口/导购", "结果", "备注"]
++    assert header == [
++        "日期", "门店", "机型", "号码", "办理的终端业务",
++        "消费", "推荐套餐", "开口/导购", "结果", "备注",
++    ]
+     cells = list(ws.iter_rows(min_row=2, values_only=True))
+     flat = [str(v) for row in cells for v in row if v is not None]
+     assert "S60" in flat and "13811110000" in flat  # 甲店
+diff --git a/tests/test_decl.py b/tests/test_decl.py
+index 858e2a0..a9dd3c9 100644
+--- a/tests/test_decl.py
++++ b/tests/test_decl.py
+@@ -62,7 +62,11 @@ def _make_store(client, imei="860000000000001"):
+     return imei
+ 
+ 
+-def _deal(conn, *, store_id, imei="", phone="15500000001", closed=True, day=None):
++def _deal(conn, *, store_id, imei="", phone="15500000001", closed=True, day=None, biz_type=None):
++    """默认按「顺差让利」发单——V0.4.06 之前的口径就是「有串码就记垫资」。
++
++    测非顺差让利的单子时显式传 ``biz_type``（传 ``""`` 就是「没选」）。
++    """
+     return db.record_deal_post(
+         conn,
+         store_id=store_id,
+@@ -72,6 +76,7 @@ def _deal(conn, *, store_id, imei="", phone="15500000001", closed=True, day=None
+         phone=phone,
+         text="",
+         imei=imei,
++        biz_type="顺差让利" if biz_type is None else biz_type,
+         biz_date=day or date(2026, 11, 2),
+     )
+ 
+@@ -255,12 +260,22 @@ def test_report_already_done_creates_pending(client):
+             user_id=1,
+         )
+         decl = db_decl.create_from_report(
+-            conn, imei=imei, store_id=sid, report_id=report_id, user_id=1
++            conn,
++            imei=imei,
++            store_id=sid,
++            report_id=report_id,
++            biz_type="顺差让利",
++            user_id=1,
+         )
+         assert decl["created"] is True
+         assert db_decl.summary(conn)["n"] == 1
+         again = db_decl.create_from_report(
+-            conn, imei=imei, store_id=sid, report_id=report_id, user_id=1
++            conn,
++            imei=imei,
++            store_id=sid,
++            report_id=report_id,
++            biz_type="顺差让利",
++            user_id=1,
+         )
+         assert again["created"] is False and again["reason"] == "duplicate"
+ 
+@@ -374,6 +389,7 @@ def test_deal_picker_selection_creates_pending(client):
+             "model": "S60元气版",
+             "phone": "15500000099",
+             "closed": "1",
++            "biz_type": "顺差让利",
+             "imei_pick": "861000000000011",
+             "note": "客户看中元气版",
+         },
+@@ -629,3 +645,202 @@ def test_transfer_expires_after_next_stock_snapshot(client):
+             conn, imei="862000000000002", to_store_id=a, biz_date=date(2026, 11, 3), user_id=1
+         )
+         assert again["created"] is True
++
++
++# ---- V0.4.06：办理的终端业务决定是否进垫资 + 串码查询 ----
++
++def test_non_rebate_biz_leaves_pool_without_money(client):
++    """选「AI手机合约」等非顺差让利 → 这台照样出池，但不记钱、不进待核。"""
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row("860000000000030"))
++
++    with db.get_db() as conn:
++        deal_id = _deal(
++            conn, store_id=sid, imei="860000000000030", phone="15500000030",
++            biz_type="AI手机合约",
++        )
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert decl is not None
++        assert decl["biz_type"] == "AI手机合约"
++        assert int(decl["rebate_cents"]) == 0
++        assert decl["state"] == db_decl.DECL_CONFIRMED  # 已办，不是待核
++        assert decl["advance_id"] is None
++        # 出池：池子里看不到这台了
++        assert not any(r["imei"] == "860000000000030" for r in db_imei.pool_rows(conn))
++        # 一分钱不参与任何合计，也不进待核队列
++        assert db_decl.summary(conn)["n"] == 0
++        assert db_decl.confirmed_totals(conn, date(2026, 11, 2), date(2026, 11, 2))["total"] == 0.0
++        assert db.advance_month_totals(conn, [sid], date(2026, 11, 2))[sid]["total"] == 0.0
++        assert conn.execute("SELECT COUNT(*) FROM advance_posts").fetchone()[0] == 0
++
++
++def test_empty_biz_type_does_not_create_money(client):
++    """没选业务类型 → 有串码也不记钱（只把这台标成已办）。"""
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row("860000000000031"))
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei="860000000000031", phone="15500000031", biz_type="")
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert decl is not None
++        assert str(decl["biz_type"]) == ""
++        assert int(decl["rebate_cents"]) == 0
++        assert decl["state"] == db_decl.DECL_CONFIRMED
++
++
++def test_rebate_switch_after_deal_recounts_pending(client):
++    """串码没变、业务类型改成顺差让利 → 待核金额补上；改成别的 → 钱撤回。"""
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row("860000000000032"))
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei="860000000000032", phone="15500000032", biz_type="")
++        assert db_decl.summary(conn)["n"] == 0
++        _deal(conn, store_id=sid, imei="860000000000032", phone="15500000032", biz_type="顺差让利")
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert decl["state"] == db_decl.DECL_PENDING
++        assert int(decl["rebate_cents"]) == db_decl.DEFAULT_REBATE_CENTS
++        assert db_decl.summary(conn)["n"] == 1
++        # 改回去：钱撤回，声明仍有效（这台仍出池）
++        _deal(conn, store_id=sid, imei="860000000000032", phone="15500000032", biz_type="直降合约")
++        decl = db_decl.deal_decl(conn, deal_id)
++        assert int(decl["rebate_cents"]) == 0
++        assert decl["state"] == db_decl.DECL_CONFIRMED
++        assert db_decl.summary(conn)["n"] == 0
++
++
++def test_confirm_skips_non_rebate_decl(client):
++    """已确认的非顺差让利声明不会落垫资行（金额 0 不进 confirm）。"""
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row("860000000000033"))
++    with db.get_db() as conn:
++        deal_id = _deal(
++            conn, store_id=sid, imei="860000000000033", phone="15500000033", biz_type="送2G流量"
++        )
++        decl = db_decl.deal_decl(conn, deal_id)
++        result = db_decl.confirm(conn, [decl["id"]], user_id=1)
++        assert result == {"confirmed": 0, "skipped": 1}
++        assert conn.execute("SELECT COUNT(*) FROM advance_posts").fetchone()[0] == 0
++
++
++def test_deal_form_posts_biz_type_and_shows_choices(client):
++    """触客页有「办理的终端业务」下拉，选完能落库。"""
++    sid = _store_id()
++    _login(client)
++    page = client.get("/deal").get_data(as_text=True)
++    assert "办理的终端业务" in page
++    assert 'name="biz_type"' in page
++    for b in ("顺差让利", "AI手机合约", "直降合约", "送2G流量", "其他"):
++        assert b in page
++    _import_stock(client, _stock_row("860000000000034"))
++    resp = client.post(
++        "/deal",
++        data={
++            "store_id": sid,
++            "model": "S60",
++            "phone": "15500000034",
++            "closed": "1",
++            "biz_type": "直降合约",
++            "imei_pick": "860000000000034",
++        },
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    assert "不记让利垫资".encode() in resp.data
++    with db.get_db() as conn:
++        row = conn.execute("SELECT biz_type FROM deal_posts ORDER BY id DESC LIMIT 1").fetchone()
++        assert row["biz_type"] == "直降合约"
++
++
++def test_imei_lookup_finds_by_tail_and_model(client):
++    """查询接口：尾号 / 机型关键字都能命中，只返回池子里的机器。"""
++    _login(client)
++    own = "示例市甲街vivo体验店"
++    with db.get_db() as conn:
++        db_imei.import_rows(
++            conn,
++            (
++                "imei,store,model,sp,day,串码标签\n"
++                f"861000000000051,{own},S60元气版,小李,2026-11-01,移动顺差\n"
++                f"861000000000052,{own},Y600 Pro,小李,2026-11-01,移动顺差\n"
++            ).encode(),
++            asof="2026-11-02",
++        )
++    data = client.get("/imei/lookup?q=000051").get_json()
++    assert data["ok"] is True
++    assert [r["imei"] for r in data["rows"]] == ["861000000000051"]
++    assert data["rows"][0]["tail"] == "000051"
++    assert data["rows"][0]["model"] == "S60元气版"
++    # 机型关键字（非数字）
++    data = client.get("/imei/lookup?q=Y600").get_json()
++    assert [r["imei"] for r in data["rows"]] == ["861000000000052"]
++    # 太短的串码不做模糊搜索（避免 900 多台全返回）
++    assert client.get("/imei/lookup?q=12345").get_json()["rows"] == []
++    # 空查询不报错
++    assert client.get("/imei/lookup?q=").get_json()["rows"] == []
++
++
++def test_imei_lookup_excludes_sold_and_declared(client):
++    """已卖出 / 已被声明的机器查不到（避免把卖过的机器又拉回来卖）。"""
++    sid = _store_id()
++    _login(client)
++    imei = _make_store(client, "860000000000035")  # _make_store 已导这台
++    with db.get_db() as conn:
++        _deal(conn, store_id=sid, imei=imei, phone="15500000035", biz_type="顺差让利")
++    resp = client.get(f"/imei/lookup?q={imei}").get_json()
++    assert resp["rows"] == []
++
++
++def test_rebate_snapshot_not_recomputed_on_unrelated_edit(client):
++    """改号码/备注不该重算待核金额：档位是生成时的快照，月中调档不影响已有待核。"""
++    sid = _store_id()
++    _login(client)
++    _import_stock(client, _stock_row("860000000000037"))
++    with db.get_db() as conn:
++        deal_id = _deal(conn, store_id=sid, imei="860000000000037", phone="15500000037")
++        assert int(db_decl.deal_decl(conn, deal_id)["rebate_cents"]) == 10000
++        db_decl.set_rebate_cents(conn, 30000)  # 管理员月中调档
++        # 同店同日同号再存一次（只改备注）→ 金额仍应是 100
++        _deal(conn, store_id=sid, imei="860000000000037", phone="15500000037", biz_type="顺差让利")
++        assert int(db_decl.deal_decl(conn, deal_id)["rebate_cents"]) == 10000
++
++
++def test_report_non_rebate_leaves_pool_without_money(client):
++    """自报「已办 + AI手机合约」→ 出池但不记账（钱只看业务类型）。"""
++    imei = _make_store(client, "860000000000036")
++    _login(client, "alpha", "123456")
++    resp = client.post(
++        "/imei/report",
++        data={"imei": imei, "action": "已办", "biz_type": "AI手机合约", "note": "合约单 A1"},
++        follow_redirects=True,
++    )
++    assert resp.status_code == 200
++    assert "让利垫资待核".encode() not in resp.data
++    with db.get_db() as conn:
++        decl = conn.execute("SELECT * FROM imei_decl").fetchone()
++        assert decl is not None
++        assert decl["biz_type"] == "AI手机合约"
++        assert int(decl["rebate_cents"]) == 0
++        assert decl["state"] == db_decl.DECL_CONFIRMED
++        assert db_decl.summary(conn)["n"] == 0
++        assert conn.execute("SELECT COUNT(*) FROM advance_posts").fetchone()[0] == 0
++        assert not any(r["imei"] == imei for r in db_imei.pool_rows(conn))
++
++
++def test_imei_lookup_requires_login(client):
++    """未登录不能查（接口也要登录态）。"""
++    resp = client.get("/imei/lookup?q=861000000000051")
++    assert resp.status_code == 302
++    assert "/login" in resp.headers["Location"]
++
++
++def test_deal_page_has_scan_button_and_camera_policy(client):
++    """扫一扫按钮与 camera 权限都准备好了（不支持时前端降级提示手填）。"""
++    _login(client)
++    client.get("/deal")  # 触发一次 after_request，拿下响应头
++    resp = client.get("/deal")
++    assert 'id="imeiScanBtn"' in resp.get_data(as_text=True)
++    assert 'id="imeiQuery"' in resp.get_data(as_text=True)
++    assert resp.headers["Permissions-Policy"] == "camera=(self), microphone=(), geolocation=()"
+-- 
+2.54.0 (Apple Git-157)
+
