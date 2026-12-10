@@ -43,6 +43,14 @@ COL_IMEI = 59
 COL_QTY = 63
 COL_PRODUCT_NAME = 48   # 商品名称（「S60t全网通(12+512G) 星星海」这样），用来切机型系列
 
+# 演示机出库判据（与 work 侧 tools/demo_machine.py 同口径，双闸取并集）：
+# ① 订单备注含「演示机出库」；② 商品档案四级分类含「演示用机／陈列演示用机」。
+# 演示机是门店领用陈列，不是消费者购买；混进分母会把终端销量与搭载率考核一起顶高。
+COL_NOTE = 6
+COL_CATEGORY4 = 46
+DEMO_NOTE_KEY = "演示机出库"
+DEMO_CAT_KEY = "演示"
+
 
 def series_of(product_name: Any) -> str:
     """机型系列：与 分析库 build_db.series_of 同一口径（按「全网通」切段取前面）。
@@ -178,6 +186,7 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
         rows_read = 0
         rows_used = 0
         skipped_category = 0
+        skipped_demo = 0
         skipped_doctype: Dict[str, int] = {}
         skipped_month = 0
         qty_fallback_rows = 0
@@ -196,6 +205,13 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
             category = str(row[COL_CATEGORY] if len(row) > COL_CATEGORY else "" or "").strip()
             if category != "手机":
                 skipped_category += 1
+                continue
+
+            # 演示机出库 = 门店领用陈列，不是消费者购买：不进终端销量与考核分母
+            note = str((row[COL_NOTE] if len(row) > COL_NOTE else "") or "").strip()
+            cat4 = str((row[COL_CATEGORY4] if len(row) > COL_CATEGORY4 else "") or "").strip()
+            if DEMO_NOTE_KEY in note or DEMO_CAT_KEY in cat4:
+                skipped_demo += 1
                 continue
 
             doctype = str(row[COL_DOCTYPE] if len(row) > COL_DOCTYPE else "" or "").strip()
@@ -240,7 +256,7 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
     finally:
         wb.close()
 
-    rows_skipped = skipped_category + sum(skipped_doctype.values()) + skipped_month
+    rows_skipped = skipped_category + skipped_demo + sum(skipped_doctype.values()) + skipped_month
     return {
         "month": target_month,
         "rows_read": rows_read,
@@ -249,6 +265,7 @@ def parse_transaction_xlsx(content: bytes, target_month: str) -> Dict[str, Any]:
         "skipped_category": skipped_category,
         "skipped_doctype": skipped_doctype,
         "skipped_month": skipped_month,
+        "skipped_demo": skipped_demo,
         "qty_fallback_rows": qty_fallback_rows,
         "days_seen": sorted(all_days),
         "by_store": {
@@ -436,6 +453,7 @@ def import_transaction_file(
         "skipped_category": parsed["skipped_category"],
         "skipped_doctype": parsed["skipped_doctype"],
         "skipped_month": parsed["skipped_month"],
+        "skipped_demo": parsed["skipped_demo"],
         "qty_fallback_rows": parsed["qty_fallback_rows"],
         "days_seen": parsed["days_seen"],
         "days_in_month": total_days_in_month,

@@ -83,6 +83,8 @@ def register_carry(app) -> None:
                         msg += f"，已覆盖旧批次 #{res['replaced_batch_id']}"
                     if res["qty_fallback_rows"]:
                         msg += f"，销量空/0 按 1 计 {res['qty_fallback_rows']} 行"
+                    if res.get("skipped_demo"):
+                        msg += f"，已剔除演示机出库 {res['skipped_demo']} 行（不进终端销量与考核）"
                     flash(msg, "ok")
 
                 if ok_count:

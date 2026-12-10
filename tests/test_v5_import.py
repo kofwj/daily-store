@@ -13,23 +13,31 @@ from app import db, db_carry
 
 
 def _make_tx_xlsx(rows: list[tuple], *, bad_dimension: bool = False) -> bytes:
-    """生成符合运营商交易流水列位的测试 xlsx（col0=单据类型, col3=完成日期, col11=门店名称, col44=品类, col63=销量）。"""
+    """生成符合运营商交易流水列位的测试 xlsx（col0=单据类型, col3=完成日期, col11=门店名称, col44=品类,
+    col63=销量；可选 col5=订单备注、col46=四级分类，用于演示机出库用例）。"""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
     header = [""] * 64
     header[0] = "单据类型"
     header[3] = "完成日期"
+    header[6] = "订单备注"
     header[11] = "门店名称"
     header[44] = "品类"
+    header[46] = "四级分类"
     header[63] = "销量"
     ws.append(header)
-    for doctype, finish_dt, store_name, cat, qty in rows:
+    for row in rows:
+        doctype, finish_dt, store_name, cat, qty = row[:5]
+        note = row[5] if len(row) > 5 else ""
+        cat4 = row[6] if len(row) > 6 else ""
         r = [""] * 64
         r[0] = doctype
         r[3] = finish_dt
+        r[6] = note
         r[11] = store_name
         r[44] = cat
+        r[46] = cat4
         r[63] = qty
         ws.append(r)
     buf = io.BytesIO()
@@ -87,6 +95,29 @@ def test_parse_and_net(tmp_db):
             (a["id"],),
         ).fetchone()
         assert (ps["sales_count"], ps["refund_count"], ps["net_count"]) == (12, 2, 10)
+
+
+def test_demo_machine_excluded(tmp_db):
+    """演示机出库不进终端销量：备注「演示机出库」与四级分类「陈列演示用机」两道闸都要拦住。"""
+    with db.get_db() as conn:
+        a, _ = _enable_sample_v5(conn)
+        data = _make_tx_xlsx(
+            [
+                ("零售单", "2026-12-09", a["name"], "手机", 1),
+                ("零售单", "2026-12-09", a["name"], "手机", 1),
+                ("零售单", "2026-12-09", a["name"], "手机", 1, "演示机出库"),
+                ("零售单", "2026-12-09", a["name"], "手机", 1, "演示机出库"),
+                ("零售单", "2026-12-09", a["name"], "手机", 1, "", "X300 Pro全网通(16+512G) 陈列演示用机"),
+            ]
+        )
+        res = db_carry.import_transaction_file(conn, "2026-12", "demo.xlsx", data)
+        assert res["rows_used"] == 2
+        assert res["skipped_demo"] == 3
+        ps = conn.execute(
+            "SELECT sales_count, net_count FROM store_month_phone_sales WHERE month='2026-12' AND store_id=?",
+            (a["id"],),
+        ).fetchone()
+        assert (ps["sales_count"], ps["net_count"]) == (2, 2)
 
 
 def test_idempotent_by_sha(tmp_db):
