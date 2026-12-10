@@ -79,7 +79,8 @@ def test_load_flow_sums_only_phone_category(tmp_path):
             "某店,智能终端,5,2026/11/10",    # 手表平板也不算
         ],
     )
-    phone, every, dates = cal.load_flow(flow)
+    phone, every, dates, skipped = cal.load_flow(flow)
+    assert skipped == 0
     assert phone["某店"] == 3          # 只累加手机
     assert every["某店"] == 17         # 全品类（用来判断"这家店有没有出现"）
     assert dates == {"2026-11-10"}     # 斜杠日期归一
@@ -95,8 +96,26 @@ def test_load_flow_returns_are_negative(tmp_path):
             "某店,手机,-1,2026/11/10",
         ],
     )
-    phone, _every, _d = cal.load_flow(flow)
+    phone, _every, _d, _s = cal.load_flow(flow)
     assert phone["某店"] == 2
+
+
+def test_load_flow_skips_demo_machine_out(tmp_path):
+    """演示机出库不进手机销量：备注「演示机出库」和四级分类「陈列演示用机」两道闸都拦。"""
+    flow = _write_flow(
+        tmp_path,
+        [
+            "门店名称,品类,销量,完成日期,订单备注,四级分类",
+            "某店,手机,2,2026/11/10,,",                                  # 真实零售
+            "某店,手机,5,2026/11/10,演示机出库,",                          # 备注闸
+            "某店,手机,3,2026/11/10,,X300 Pro全网通(16+512G) 陈列演示用机",  # 档案闸
+            "某店,第三方,1,2026/11/10,演示机出库,",                        # 配件演示机同样不算
+        ],
+    )
+    phone, every, _dates, skipped = cal.load_flow(flow)
+    assert phone["某店"] == 2      # 只算 2 台真实零售
+    assert every["某店"] == 11     # 全品类照算（证明这家店出现在流水里）
+    assert skipped == 3            # 三条演示机行被剔
 
 
 def test_guess_date_needs_exactly_one_date():

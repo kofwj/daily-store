@@ -64,6 +64,13 @@ COL_STORE = ("门店名称", "门店", "零售商名称")
 COL_CATEGORY = ("品类", "商品大类", "三级分类")
 COL_QTY = ("销量", "数量", "销售数量")
 COL_DATE = ("完成日期", "业务日期", "销售日期")
+COL_NOTE = ("订单备注",)
+COL_CATEGORY4 = ("四级分类",)
+
+# 演示机出库判据（与 app/db_carry.py、work 侧 tools/demo_machine.py 同一口径）：
+# 门店领用陈列，不是卖给顾客，校准手机销量时必须剔掉，否则手填数会被演示机顶高。
+DEMO_NOTE_KEY = "演示机出库"
+DEMO_CAT_KEY = "演示"
 
 
 def _pick(header: List[str], names: Tuple[str, ...]) -> Optional[int]:
@@ -75,10 +82,10 @@ def _pick(header: List[str], names: Tuple[str, ...]) -> Optional[int]:
     return None
 
 
-def load_flow(path: str) -> Tuple[Dict[str, float], Dict[str, float], set]:
-    """读流水 → ({店名: 手机净销量}, {店名: 全品类销量}, {出现的日期})。
+def load_flow(path: str) -> Tuple[Dict[str, float], Dict[str, float], set, int]:
+    """读流水 → ({店名: 手机净销量}, {店名: 全品类销量}, {出现的日期}, 剔除的演示机行数)。
 
-    只认 ``品类 == 手机``；``销量`` 已带符号，直接累加。
+    演示机出库计入「全品类」（证明这家店今天在流水里出现），但不计入手机销量。
     """
     if path.lower().endswith((".xlsx", ".xlsm")):
         import openpyxl
@@ -108,9 +115,13 @@ def load_flow(path: str) -> Tuple[Dict[str, float], Dict[str, float], set]:
             % (i_store, i_cat, i_qty, "/".join(header[:12]))
         )
 
+    i_note = _pick(header, COL_NOTE)
+    i_cat4 = _pick(header, COL_CATEGORY4)
+
     phone: Dict[str, float] = defaultdict(float)
     every: Dict[str, float] = defaultdict(float)
     dates: set = set()
+    skipped_demo = 0
     for row in rows[1:]:
         if len(row) <= max(i_store, i_cat, i_qty):
             continue
@@ -122,13 +133,18 @@ def load_flow(path: str) -> Tuple[Dict[str, float], Dict[str, float], set]:
         except (TypeError, ValueError):
             continue
         every[store] += qty
-        if str(row[i_cat] or "").strip() == PHONE_CATEGORY:
+        note = str(row[i_note] or "") if i_note is not None and len(row) > i_note else ""
+        cat4 = str(row[i_cat4] or "") if i_cat4 is not None and len(row) > i_cat4 else ""
+        if DEMO_NOTE_KEY in note or DEMO_CAT_KEY in cat4:
+            # 演示机出库：算「这家店出现在流水里」，但绝不算手机销量
+            skipped_demo += 1
+        elif str(row[i_cat] or "").strip() == PHONE_CATEGORY:
             phone[store] += qty
         if i_date is not None:
             day = str(row[i_date] or "").strip().replace("/", "-")[:10]
             if day:
                 dates.add(day)
-    return dict(phone), dict(every), dates
+    return dict(phone), dict(every), dates, skipped_demo
 
 
 def guess_date(dates: set) -> Optional[datetime.date]:
@@ -344,7 +360,9 @@ def main() -> int:
     if a.db:
         os.environ["STORE_DAILY_DB"] = a.db
 
-    flow_phone, flow_all, dates = load_flow(a.flow)
+    flow_phone, flow_all, dates, skipped_demo = load_flow(a.flow)
+    if skipped_demo:
+        print("已剔除演示机出库 %d 行（不进手机销量）" % skipped_demo)
     if a.date:
         biz_date = datetime.date.fromisoformat(a.date)
     else:
