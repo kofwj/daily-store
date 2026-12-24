@@ -790,6 +790,28 @@ def test_unknown_filter_is_ignored(admin_client, day_scene):
     assert "示例市 · 2 家" in body  # 小计回来了 = 全店视野
 
 
+
+def test_mobile_code_filter(admin_client, day_scene):
+    """移动编码筛选：只看有 / 无 mobile_code 的店；表、文案、Excel 同口径。"""
+    day = day_scene.isoformat()
+    body = admin_client.get(f"/compare?date={day}&mobile=yes").get_data(as_text=True)
+    assert "示例甲店" in body and "示例戊店" in body
+    assert "示例丙店" not in body and "示例巳店" not in body
+    assert "有移动编码" in body  # 抬头 / 文案带上筛选范围
+    no_body = admin_client.get(f"/compare?date={day}&mobile=no").get_data(as_text=True)
+    assert "示例丙店" in no_body and "示例巳店" in no_body
+    assert "示例甲店" not in no_body and "示例戊店" not in no_body
+    assert "无移动编码" in no_body
+    # 不认识的取值当没传
+    junk = admin_client.get(f"/compare?date={day}&mobile=xx").get_data(as_text=True)
+    assert "示例甲店" in junk and "示例丙店" in junk
+    # Excel 同样按筛选走
+    resp = admin_client.get(f"/compare.xlsx?view=day&date={day}&mobile=yes")
+    ws = load_workbook(io.BytesIO(resp.data)).active
+    names = [str(row[1] or "") for row in ws.iter_rows(min_row=2, values_only=True)]
+    assert "示例市丙路vivo体验店" not in names and "邻市巳街vivo专卖店" not in names
+    assert "示例市甲街vivo体验店" in names
+
 def test_empty_day_with_filter_still_lists_stores(admin_client, day_scene):
     """筛过的空日：范围内门店照样各占一行（未交日报），不只是给一句空话。"""
     empty = (work_day() - timedelta(days=40)).isoformat()

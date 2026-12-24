@@ -222,30 +222,40 @@ def bulletin_title(city: str) -> str:
 
 
 def _day_scope(stores) -> Dict[str, Any]:
-    """单日视图的地市 / 区域经理 / 顾问筛选：跟通报表同一套控件，只有默认值不同。
+    """单日视图的地市 / 区域经理 / 顾问 / 移动编码筛选：跟通报表同一套控件，只有默认值不同。
 
     通报表默认落在南通市，这页默认「全部」——打开是单日全店视野，想看某个
     地市 / 哪位区域经理 / 哪类顾问再选。传了不认识的值当没传，别把表滤成空的。
-    顾问筛选是 `?advisor=yes|no`，只作用于单日视图，单店逐日不涉及。
+    顾问筛选是 `?advisor=yes|no`，移动编码筛选是 `?mobile=yes|no`（只看有 / 无
+    `mobile_code` 的门店），都只作用于单日视图，单店逐日不涉及。
     """
     cities, managers = scope_options(stores)
     city = (request.args.get("city") or "").strip()
     area = (request.args.get("area") or "").strip()
     advisor = (request.args.get("advisor") or "").strip()
+    mobile = (request.args.get("mobile") or "").strip()
     if city not in cities:
         city = ""
     if area not in managers:
         area = ""
     if advisor not in ("yes", "no"):
         advisor = ""
+    if mobile not in ("yes", "no"):
+        mobile = ""
     picked = filter_stores(stores, city, area)
     if advisor == "yes":
         picked = [s for s in picked if (s["advisor_name"] or "").strip()]
     elif advisor == "no":
         picked = [s for s in picked if not (s["advisor_name"] or "").strip()]
+    if mobile == "yes":
+        picked = [s for s in picked if (s["mobile_code"] or "").strip()]
+    elif mobile == "no":
+        picked = [s for s in picked if not (s["mobile_code"] or "").strip()]
     bits = [b for b in (city, area) if b]
     if advisor:
         bits.append("有顾问" if advisor == "yes" else "无顾问")
+    if mobile:
+        bits.append("有移动编码" if mobile == "yes" else "无移动编码")
     return {
         "stores": picked,
         "city": city,
@@ -253,6 +263,7 @@ def _day_scope(stores) -> Dict[str, Any]:
         "area": area,
         "areas": managers,
         "advisor": advisor,
+        "mobile": mobile,
         "label": " · ".join(bits),
     }
 
@@ -602,7 +613,7 @@ def _back_kwargs(form) -> Dict[str, Any]:
     if form.get("date"):
         kwargs["date"] = form.get("date")
     # 筛选也得带回：改完一格还回到同一个地市 / 区域经理视野
-    for key in ("city", "area", "advisor"):
+    for key in ("city", "area", "advisor", "mobile"):
         if form.get(key):
             kwargs[key] = form.get(key)
     return kwargs
@@ -662,6 +673,7 @@ def register_compare(app) -> None:
             area=scope["area"],
             areas=scope["areas"],
             advisor=scope["advisor"],
+            mobile=scope["mobile"],
             bulletin_title=title,
             **payload,
         )

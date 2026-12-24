@@ -39,7 +39,7 @@
   {# 筛选 + 动作同一个 flex 行（跟通报表一个模子）；控件放不下时折行，故把动作组整条压到第二行。 #}
   <form method="get" class="page-filters">
     <div class="seg">
-      <a class="{{ 'active' if view == 'day' else '' }}" href="{{ url_for('compare', view='day', date=(date.isoformat() if view == 'day' else none), store_id=(store.id if view == 'store' else none), month=(month.isoformat() if view == 'store' else none), advisor=advisor or none) }}">单日全店</a>
+      <a class="{{ 'active' if view == 'day' else '' }}" href="{{ url_for('compare', view='day', date=(date.isoformat() if view == 'day' else none), store_id=(store.id if view == 'store' else none), month=(month.isoformat() if view == 'store' else none), advisor=advisor or none, mobile=mobile or none) }}">单日全店</a>
       <a class="{{ 'active' if view == 'store' else '' }}" href="{{ url_for('compare', view='store', store_id=(store.id if view == 'store' else none), month=(month.isoformat() if view == 'store' else none), date=(date.isoformat() if view == 'day' else none)) }}">单店逐日</a>
     </div>
     {% if view == 'day' %}
@@ -76,10 +76,18 @@
         <option value="no" {% if advisor == 'no' %}selected{% endif %}>只看无顾问</option>
       </select>
     </label>
-    <a class="btn ghost" href="{{ url_for('compare', view='day', date=prev_date.isoformat(), city=city or none, area=area or none, advisor=advisor or none) }}">‹ 前一天</a>
-    {% if next_date %}<a class="btn ghost" href="{{ url_for('compare', view='day', date=next_date.isoformat(), city=city or none, area=area or none, advisor=advisor or none) }}">后一天 ›</a>{% endif %}
+    <label class="filter">
+      <span>移动编码</span>
+      <select name="mobile" onchange="this.form.submit()">
+        <option value="" {% if not mobile %}selected{% endif %}>全部</option>
+        <option value="yes" {% if mobile == 'yes' %}selected{% endif %}>只看有移动编码</option>
+        <option value="no" {% if mobile == 'no' %}selected{% endif %}>只看无移动编码</option>
+      </select>
+    </label>
+    <a class="btn ghost" href="{{ url_for('compare', view='day', date=prev_date.isoformat(), city=city or none, area=area or none, advisor=advisor or none, mobile=mobile or none) }}">‹ 前一天</a>
+    {% if next_date %}<a class="btn ghost" href="{{ url_for('compare', view='day', date=next_date.isoformat(), city=city or none, area=area or none, advisor=advisor or none, mobile=mobile or none) }}">后一天 ›</a>{% endif %}
     <div class="page-filters" style="flex: 0 0 100%">
-      <a class="btn ghost" href="{{ url_for('compare_xlsx', view='day', date=date.isoformat(), city=city or none, area=area or none, advisor=advisor or none) }}">导出 Excel</a>
+      <a class="btn ghost" href="{{ url_for('compare_xlsx', view='day', date=date.isoformat(), city=city or none, area=area or none, advisor=advisor or none, mobile=mobile or none) }}">导出 Excel</a>
       {% if rows %}
       <button type="button" id="btnCopyShot" onclick="shotCopyImage()">复制图片</button>
       <button type="button" id="btnDownShot" class="ghost" onclick="shotDownloadImage()">下载图片</button>
@@ -200,6 +208,7 @@
             <input type="hidden" name="city" value="{{ city }}">
             <input type="hidden" name="area" value="{{ area }}">
             <input type="hidden" name="advisor" value="{{ advisor }}">
+            <input type="hidden" name="mobile" value="{{ mobile }}">
             <input type="number" min="0" step="1" name="value" value="{{ r.sold }}" title="点格子改手机销量，回车保存这一格{% if r.fix_title %} · {{ r.fix_title }}{% endif %}">
           </form>
           <span class="cell-plain" style="display:none">{{ r.sold }}</span>
@@ -219,6 +228,7 @@
             <input type="hidden" name="city" value="{{ city }}">
             <input type="hidden" name="area" value="{{ area }}">
             <input type="hidden" name="advisor" value="{{ advisor }}">
+            <input type="hidden" name="mobile" value="{{ mobile }}">
             <input type="number" min="0" step="1" name="value" value="{{ r.aux }}" title="{{ r.aux_title or '点格子填业辅查询登记，回车保存这一格' }}">
           </form>
           <span class="cell-plain" style="display:none">{{ r.aux }}</span>
