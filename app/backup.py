@@ -24,6 +24,7 @@ OPTIONAL_TABLES = {
     "store_month_phone_sales": {"month", "store_id", "net_count"},
     "store_month_carry": {"month", "store_id", "score", "state"},
     "store_carry_audit": {"id", "month", "action", "created_at"},
+    "pos_phone_sales": {"biz_date", "store_id", "qty"},
 }
 MAX_RESTORE_BYTES = 32 * 1024 * 1024
 FINGERPRINT_NAME = ".last_offsite_fp"

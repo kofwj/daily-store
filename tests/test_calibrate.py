@@ -300,3 +300,98 @@ def test_other_city_store_is_calibrated_too(client):
         assert hit["state"] == "fix"
         cal.apply_fixes(conn, data["rows"], DAY, cal.pick_admin(conn))
     assert _phone(int(row["id"])) == 3
+
+
+# ---- 方案 2：POS 每日快照 + 补交 / 补录日报自动校准 ----
+
+def test_pos_snapshot_only_stores_present_in_flow(client):
+    """--apply 时把流水里出现过的店净销量落库；没出现的店不写（未知，不是 0）。"""
+    sid = _store_id()
+    with db.get_db() as conn:
+        data = cal.build_rows(
+            conn, {"示例市甲街vivo体验店": 3}, {"示例市甲街vivo体验店": 3}, DAY
+        )
+        assert data["present_ids"] == [sid]
+        assert cal.save_pos_snapshot(conn, data, DAY) == 1
+        assert db_query.pos_phone_qty(conn, sid, DAY) == 3
+        # 没出现在流水里的店（别的种子店）没有快照
+        other = conn.execute(
+            "SELECT id FROM stores WHERE code='store-beta'"
+        ).fetchone()["id"]
+        assert db_query.pos_phone_qty(conn, other, DAY) is None
+
+    # 同一天重跑是覆盖，不重复插入
+    with db.get_db() as conn:
+        cal.save_pos_snapshot(conn, data, DAY)
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM pos_phone_sales WHERE biz_date=?", (DAY.isoformat(),)
+        ).fetchone()[0]
+    assert cnt == 1
+
+
+def test_late_report_auto_calibrates_from_pos_snapshot(client):
+    """补交日报（手填 0，实际 POS 3）→ save_daily 自动对齐到 3 并留痕。"""
+    sid = _store_id()
+    with db.get_db() as conn:
+        db_query.save_pos_phone_sales(conn, DAY, {sid: 3})
+    with db.get_db() as conn:
+        auto = db.save_daily(
+            conn, store_id=sid, biz_date=DAY, values={"phone_sales": 0}, user_id=1
+        )
+    assert auto == (0, 3)
+    assert _phone(sid) == 3
+    with db.get_db() as conn:
+        edit = conn.execute(
+            "SELECT before_json, after_json, note FROM report_edits"
+            " WHERE store_id=? AND biz_date=? ORDER BY id DESC LIMIT 1",
+            (sid, DAY.isoformat()),
+        ).fetchone()
+    assert '"phone_sales": 0' in edit["before_json"]
+    assert '"phone_sales": 3' in edit["after_json"]
+    assert edit["note"] == db_query.POS_AUTOCAL_NOTE
+
+
+def test_late_report_matching_pos_is_not_touched(client):
+    """手填数跟 POS 一致 → 不产生多余的修改记录。"""
+    sid = _store_id()
+    with db.get_db() as conn:
+        db_query.save_pos_phone_sales(conn, DAY, {sid: 3})
+    with db.get_db() as conn:
+        auto = db.save_daily(
+            conn, store_id=sid, biz_date=DAY, values={"phone_sales": 3}, user_id=1
+        )
+        edits = conn.execute(
+            "SELECT COUNT(*) FROM report_edits WHERE store_id=? AND biz_date=?",
+            (sid, DAY.isoformat()),
+        ).fetchone()[0]
+    assert auto is None
+    assert edits == 0
+    assert _phone(sid) == 3
+
+
+def test_no_pos_snapshot_leaves_late_report_alone(client):
+    """那天没导过流水（或店没出现在流水里）→ 补交保存不自动改手填数。"""
+    sid = _store_id()
+    with db.get_db() as conn:
+        auto = db.save_daily(
+            conn, store_id=sid, biz_date=DAY, values={"phone_sales": 2}, user_id=1
+        )
+    assert auto is None
+    assert _phone(sid) == 2
+
+
+def test_past_date_form_submit_flashes_auto_calibration(admin_client):
+    """管理员在报日报页补交：保存后手机销量自动对齐 POS，并 flash 告知。"""
+    sid = _store_id()
+    today_d = date.today()
+    with db.get_db() as conn:
+        db_query.save_pos_phone_sales(conn, today_d, {sid: 4})
+    resp = admin_client.post(
+        "/today",
+        data={"store_id": str(sid), "date": today_d.isoformat(), "m_phone_sales": "0"},
+        follow_redirects=True,
+    )
+    html = resp.get_data(as_text=True)
+    assert "手机销量已按当天 POS 流水校准：0 → 4 台" in html
+    with db.get_db() as conn:
+        assert db_query.day_values(conn, sid, today_d)["phone_sales"] == 4

@@ -100,7 +100,7 @@ def register_daily(app) -> None:
                 compact_sections = broadcast_compact_sections(conn)
                 note = (request.form.get("note") or "").strip()
                 before = db.day_values(conn, store["id"], biz_date)
-                db.save_daily(
+                auto_cal = db.save_daily(
                     conn,
                     store_id=store["id"],
                     biz_date=biz_date,
@@ -125,10 +125,15 @@ def register_daily(app) -> None:
                         store_id=store["id"],
                         user_id=g.user["id"],
                         before=before,
-                        after=values,
+                        after=(dict(values, phone_sales=auto_cal[1]) if auto_cal else values),
                         note="覆盖保存",
                     )
                 flash("已保存，累计已按本月重算", "ok")
+                if auto_cal:
+                    flash(
+                        f"手机销量已按当天 POS 流水校准：{auto_cal[0]} → {auto_cal[1]} 台",
+                        "ok",
+                    )
                 # 先提交放写锁：企微播报的网络调用慢，不能拖住其他店的保存
                 conn.commit()
                 from . import wecom

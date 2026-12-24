@@ -263,6 +263,7 @@ def build_rows(
         "unmatched": dict(unmatched),
         "absent": absent,
         "reported_n": len(reported),
+        "present_ids": sorted(present),
     }
 
 
@@ -346,6 +347,26 @@ def pick_admin(conn: sqlite3.Connection) -> int:
     return int(row["id"])
 
 
+def save_pos_snapshot(
+    conn: sqlite3.Connection, data: Dict[str, Any], biz_date: datetime.date
+) -> int:
+    """把当天流水里出现过的门店手机净销量落库（覆盖同一天），返回写入家数。
+
+    只写 present_ids（当天流水里出现过，含手机 0 台的店）：没出现的店不写，
+    补交日报时就不会把它当实销 0 覆盖手填数。
+    """
+    from app import db_query
+
+    present = {int(x) for x in (data.get("present_ids") or [])}
+    pos_map = {
+        int(r["store_id"]): int(r["pos"])
+        for r in data["rows"]
+        if int(r["store_id"]) in present
+    }
+    db_query.save_pos_phone_sales(conn, biz_date, pos_map)
+    return len(pos_map)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="用 POS 交易流水校准某天的手机销量")
     ap.add_argument("--flow", required=True, help="交易流水 xlsx / csv")
@@ -385,9 +406,13 @@ def main() -> int:
             print("dry-run：未写库。确认无误后加 --apply 执行校准。")
             return 0 if not (data["absent"] or data["unmatched"]) else 2
 
+        n_pos = save_pos_snapshot(conn, data, biz_date)
+        conn.commit()
+        print("")
+        print("POS 手机销量快照已写入：%d 家（业务日 %s）" % (n_pos, biz_date.isoformat()))
+
         if not fixes:
-            print("")
-            print("没有需要校准的门店，库未改动。")
+            print("没有需要校准的门店，日报未改动。")
             return 0 if not (data["absent"] or data["unmatched"]) else 2
 
         user_id = pick_admin(conn)

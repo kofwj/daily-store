@@ -215,6 +215,8 @@ MIGRATIONS: List[Tuple[int, str, str]] = [
     # 迁到 21 两边都安全。migrate() 只按版本号判重，不要求连号。
     (21, "retire_id_check_metric", "_retire_id_check_metric"),
     (22, "v5_carry_score", "_v5_carry_score"),
+    # 26 起跳：生产库已被测试分支 23–25 占号；迁移按版本号判重，用 26 才不会被跳过
+    (26, "pos_phone_sales_daily", "_ensure_pos_phone_sales"),
 ]
 
 def init_db() -> None:
@@ -296,6 +298,7 @@ def migrate() -> None:
             "_oct_coin_cut_rework": _oct_coin_cut_rework,
             "_retire_id_check_metric": _retire_id_check_metric,
             "_v5_carry_score": _v5_carry_score,
+            "_ensure_pos_phone_sales": _ensure_pos_phone_sales,
         }
         for version, name, fn_name in sorted(MIGRATIONS):
             if version in applied:
@@ -451,6 +454,23 @@ def _ensure_deal_edits(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_deal_edits_edited_at ON deal_edits(edited_at DESC, id DESC)"
     )
+
+def _ensure_pos_phone_sales(conn: sqlite3.Connection) -> None:
+    """POS 每日每店手机净销量（校准用快照）。
+
+    只存「当天出现在交易流水里」的门店：没出现的店不在表里 = 不知道（导出可能漏片区），
+    补交日报时不能当成实销 0 去覆盖手填数。
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pos_phone_sales (
+            biz_date TEXT NOT NULL,
+            store_id INTEGER NOT NULL REFERENCES stores(id),
+            qty INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (biz_date, store_id)
+        )
+    """)
+
 
 def _ensure_advance_edits(conn: sqlite3.Connection) -> None:
     conn.execute("""

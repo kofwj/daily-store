@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import date
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .db_core import (
     _now,
@@ -79,7 +79,7 @@ def save_daily(
     user_id: int,
     compact: bool = False,
     note: str = "",
-) -> None:
+) -> Optional[Tuple[int, int]]:
     # 最高频写路径：先占写锁再写，避免并发保存时 DEFERRED 升级写锁偶发 locked
     begin_immediate(conn)
     codes = {row["code"] for row in list_metrics(conn)}
@@ -121,6 +121,74 @@ def save_daily(
                 """,
                 (day, store_id, code),
             )
+    return auto_calibrate_phone_sales(
+        conn, store_id=store_id, biz_date=biz_date, user_id=user_id
+    )
+
+POS_CAL_NOTE = "POS流水校准"
+POS_AUTOCAL_NOTE = "POS流水校准（补交自动）"
+
+
+def save_pos_phone_sales(
+    conn: sqlite3.Connection, biz_date: date, per_store: Mapping[int, int]
+) -> None:
+    """把某天 POS 手机净销量快照写进库（覆盖同一天）：只传流水里出现过的门店。"""
+    begin_immediate(conn)
+    day = biz_date.isoformat()
+    conn.execute("DELETE FROM pos_phone_sales WHERE biz_date=?", (day,))
+    now = _now()
+    for sid, qty in per_store.items():
+        conn.execute(
+            "INSERT INTO pos_phone_sales(biz_date, store_id, qty, updated_at) VALUES (?, ?, ?, ?)",
+            (day, int(sid), max(0, int(qty)), now),
+        )
+
+
+def pos_phone_qty(
+    conn: sqlite3.Connection, store_id: int, biz_date: date
+) -> Optional[int]:
+    """POS 那天那店的手机净销量；没快照（流水里没这家店 / 那天没导过流水）返回 None。"""
+    row = conn.execute(
+        "SELECT qty FROM pos_phone_sales WHERE biz_date=? AND store_id=?",
+        (biz_date.isoformat(), int(store_id)),
+    ).fetchone()
+    return int(row["qty"]) if row is not None else None
+
+
+def auto_calibrate_phone_sales(
+    conn: sqlite3.Connection, *, store_id: int, biz_date: date, user_id: int
+) -> Optional[Tuple[int, int]]:
+    """补交 / 补录日报保存后，按当天 POS 快照自动校准手机销量；返回 (旧值, 新值)。
+
+    只在有 POS 快照（当天流水里出现过这家店）且手填数与 POS 不一致时才改；
+    跟 save_daily 同一笔事务，记 report_edits（备注跟早间校准分开，便于识别）。
+    """
+    target = pos_phone_qty(conn, store_id, biz_date)
+    if target is None:
+        return None
+    current = int(day_values(conn, store_id, biz_date).get("phone_sales", 0) or 0)
+    if current == target:
+        return None
+    conn.execute(
+        """
+        INSERT INTO daily_facts(biz_date, store_id, metric_code, day_value)
+        VALUES (?, ?, 'phone_sales', ?)
+        ON CONFLICT(biz_date, store_id, metric_code) DO UPDATE SET
+            day_value=excluded.day_value
+        """,
+        (biz_date.isoformat(), int(store_id), int(target)),
+    )
+    record_edit(
+        conn,
+        biz_date=biz_date,
+        store_id=int(store_id),
+        user_id=user_id,
+        before={"phone_sales": current},
+        after={"phone_sales": int(target)},
+        note=POS_AUTOCAL_NOTE,
+    )
+    return (current, int(target))
+
 
 def week_metric_total(
     conn: sqlite3.Connection, store_id: int, start: date, end: date, metric_codes: Sequence[str]
