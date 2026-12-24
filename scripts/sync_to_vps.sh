@@ -36,6 +36,15 @@ for arg in "$@"; do
   esac
 done
 
+# 生产只跑 main。测试分支（如 feat/province-advance-invoice）只对测试实例，
+# 误推到生产会换掉业务口径（例如 12 月全省版的「顺差让利不再自动入垫资」）。
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
+if [[ "$CURRENT_BRANCH" != "main" && "${ALLOW_BRANCH:-0}" != "1" ]]; then
+  echo "当前分支是 ${CURRENT_BRANCH:-未知}，不是生产分支 main——已拦住，不往生产推。" >&2
+  echo "测试分支请走测试实例；确实要推这个分支：ALLOW_BRANCH=1 ./scripts/sync_to_vps.sh" >&2
+  exit 1
+fi
+
 # 部署门禁：lint + 类型 + 测试全过才推。约 75 秒。
 echo "→ 部署前检查"
 PY="./.venv/bin/python"
