@@ -265,9 +265,6 @@
       </tr>
     </tfoot>
   </table>
-  {% if silent_n %}
-  <p class="muted board-note">另有 {{ silent_n }} 家当天没交日报也没触客记录。</p>
-  {% endif %}
   {% else %}
   <p class="muted">{% if city or area %}筛选范围内这一天没有店交日报，也没有触客记录。{% else %}这一天没有店交日报，也没有触客记录。{% endif %}</p>
   {% endif %}

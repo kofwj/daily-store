@@ -148,7 +148,7 @@ def test_diff_and_ratio_text():
 
 @pytest.fixture()
 def day_scene(admin_client):
-    """口径示例：乙店 180.00%、甲店 100.00%、巳店 / 戊店销量 0 写「-」、丁店未交日报、丙店静默。"""
+    """口径示例：乙店 180.00%、甲店 100.00%、巳店 / 戊店销量 0 写「-」、丁店未交日报、丙店全空也留行。"""
     day = work_day()
     seed_report("store-beta", day, 5)
     seed_touch("store-beta", day, 9)
@@ -174,12 +174,12 @@ def test_day_table_numbers_and_unsubmitted(admin_client, day_scene):
     # 比例 100.00% 就是「刚好持平」；少报 / 多报 / 一致这些字样全没了
     assert "100.00%" in row_of(body, "示例甲店")
     assert "少报" not in body and "多报" not in body and "一致" not in body
-    # 地市小计：邻市 2 家已交 + 1 家未交
-    assert "示例市 · 2 家" in body
+    # 地市小计：示例市 2 家已交 + 1 家全空（也计入未交）；邻市 2 家已交 + 1 家未交
+    assert "示例市 · 2 家（未交 1）" in body
     assert "邻市 · 2 家（未交 1）" in body
-    # 静默店（无日报无触客）不占表行，只报个数
-    assert "另有 1 家当天没交日报也没触客记录" in body
-    assert "示例丙店" not in body
+    # 全空店（无日报无触客）也留一行、写「未交日报」，不再有「另有 N 家」脚注
+    assert "未交日报" in row_of(body, "示例丙店")
+    assert "另有 1 家当天没交日报也没触客记录" not in body
     # 门店格下面不再挂地市名（地市由分组小计行交代）
     assert '<span class="sub">' not in row_of(body, "示例甲店")
 
@@ -235,26 +235,26 @@ def test_ratio_rule_in_tooltip_not_page_copy(admin_client, day_scene):
 
 
 def test_day_copy_text_lines():
-    """纯函数：一行合计 + 「不足 100.00% N 家」点名（最差在前）；旧的三段不再出现。"""
+    """纯函数：一行合计 + 「不足 100.00% N 家」点名（最差在前）；全空店不进文案。"""
     rows = [
-        {"name": "示例乙店", "ratio": 1.8, "ratio_text": "180.00%"},
-        {"name": "示例甲店", "ratio": 1.0, "ratio_text": "100.00%"},
-        {"name": "示例戊店", "ratio": 0.4, "ratio_text": "40.00%"},
+        {"name": "示例乙店", "ratio": 1.8, "ratio_text": "180.00%", "submitted": True},
+        {"name": "示例甲店", "ratio": 1.0, "ratio_text": "100.00%", "submitted": True},
+        {"name": "示例戊店", "ratio": 0.4, "ratio_text": "40.00%", "submitted": True},
+        {"name": "示例丙店", "touch": 0, "aux": 0, "submitted": False},
     ]
     totals = {"n": 3, "touch": 21, "sold": 13, "ratio_text": "161.54%"}
     text = day_copy_text(
         biz_date=date(2026, 10, 11),
         rows=rows,
         totals=totals,
-        silent_n=1,
         scope_label="示例市",
     )
     assert text.splitlines() == [
         "【服务通报】10月11日（示例市）",
         "合计：触客 21 条 · 手机销量 13 台 · 触客/销量 161.54%",
         "不足 100.00% 1 家：示例戊店 40.00%",
-        "另有 1 家没交日报也没触客记录",
     ]
+    assert "示例丙店" not in text and "另有" not in text
 
 
 def test_day_copy_text_empty_day():
@@ -301,11 +301,13 @@ def test_area_order_rank_is_fixed():
 
 
 def test_empty_day(admin_client):
-    """那天既没日报也没触客：表空，不报错。"""
+    """那天既没日报也没触客：全店仍各占一行（写未交日报），不报错、不出文案块。"""
     day = (work_day() - timedelta(days=40)).isoformat()
     resp = admin_client.get(f"/compare?date={day}")
     assert resp.status_code == 200
-    assert "这一天没有店交日报，也没有触客记录" in resp.get_data(as_text=True)
+    body = resp.get_data(as_text=True)
+    assert "未交日报" in row_of(body, "示例甲店")
+    assert 'id="copyText"' not in body
 
 
 # ---------------------------------------------------------------- 通报图片
@@ -441,12 +443,13 @@ def test_shot_date_not_zero_padded(admin_client, tmp_db):
     assert f"{day.month}月{day.day}日" in body
     assert f"{day.month}月{day.day:02d}日" not in body
 
-def test_shot_hidden_on_empty_day(admin_client, day_scene):
-    """空日没有图可截（按钮和脚本都不出）。"""
+def test_shot_on_empty_day_lists_unsubmitted(admin_client, day_scene):
+    """空日也家家一行（未交日报），所以图照样能截出来（按钮和脚本都出）。"""
     empty = (work_day() - timedelta(days=40)).isoformat()
     body = admin_client.get(f"/compare?date={empty}").get_data(as_text=True)
-    assert "复制图片" not in body and 'id="btnCopyShot"' not in body
-    assert 'id="shotPreviewCard"' not in body
+    assert "未交日报" in row_of(body, "示例甲店")
+    assert "复制图片" in body and 'id="btnCopyShot"' in body
+    assert 'id="shotPreviewCard"' in body
 
 
 def test_store_view_shot_and_no_missing_note(admin_client, tmp_db):
@@ -787,11 +790,13 @@ def test_unknown_filter_is_ignored(admin_client, day_scene):
     assert "示例市 · 2 家" in body  # 小计回来了 = 全店视野
 
 
-def test_empty_day_wording_with_filter(admin_client, day_scene):
-    """筛过的空日：文案点明是筛选范围内没数据。"""
+def test_empty_day_with_filter_still_lists_stores(admin_client, day_scene):
+    """筛过的空日：范围内门店照样各占一行（未交日报），不只是给一句空话。"""
     empty = (work_day() - timedelta(days=40)).isoformat()
     body = admin_client.get(f"/compare?date={empty}&city=示例市").get_data(as_text=True)
-    assert "筛选范围内这一天没有店交日报" in body
+    assert "示例甲店" in body and "未交日报" in row_of(body, "示例甲店")
+    assert "示例丙店" in body  # 全空也留行
+    assert "示例戊店" not in body  # 邻市不在筛选范围内
 
 
 def test_edit_cell_goes_back_to_same_filter(admin_client, day_scene):
@@ -824,7 +829,9 @@ def test_day_export_respects_filter(admin_client, day_scene):
     assert any(str(h).startswith("本月累计触客条数（") for h in header)
     labels = [str(row[1] or "") for row in ws.iter_rows(min_row=2, values_only=True)]
     names = [x for x in labels if x and x != "合计"]
-    assert sorted(names) == sorted(["示例市甲街vivo体验店", "示例市乙街vivo专卖店"])
+    assert sorted(names) == sorted(
+        ["示例市甲街vivo体验店", "示例市乙街vivo专卖店", "示例市丙路vivo体验店"]
+    )  # 全空店也留一行（未交日报）
     assert labels.count("合计") == 1  # 表尾合计行只写「合计」，不再带「（已交 N 家）」
 
 def test_table_wears_bulletin_style(admin_client, day_scene):

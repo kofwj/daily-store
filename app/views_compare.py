@@ -281,19 +281,25 @@ def day_copy_text(
     biz_date: date,
     rows: Sequence[Mapping[str, Any]],
     totals: Mapping[str, Any],
-    silent_n: int = 0,
     scope_label: str = "",
     month: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """单日通报文案（贴微信群）：一句合计 + 本月累计 + 不足 100.00% 点名。
 
+    表里每家店都占一行（全空也留行、写「未交日报」），文案只汇总当天有动静的
+    那批（交了日报 / 有触客 / 有业辅登记）——全空的门店不把名单和月累计铺满。
     点名的就是「触客 ÷ 手机销量 < 100.00%」那几家，按比值升序（最差在前）——
-    谁的口子最大一眼看得出。没交日报又没触客的那批只报个数，不把名单铺满。
-    业辅查询登记那天没登记就不出这一段（天天挂个「0 条」只是噪音）；
-    本月累计给两行：一行是全表合计、一行按店铺开（跟着当前筛选走）。
+    谁的口子最大一眼看得出。业辅查询登记那天没登记就不出这一段（天天挂个
+    「0 条」只是噪音）；本月累计给两行：一行是全表合计、一行按店铺开
+    （跟着当前筛选走）。
     """
-    if not rows:
-        return ""  # 没有店进表（全静默）：没有可通报的内容
+    live = [
+        r
+        for r in rows
+        if r.get("submitted") or int(r.get("touch") or 0) or int(r.get("aux") or 0)
+    ]
+    if not live:
+        return ""  # 全天全店都没交日报、也没触客 / 业辅：没有可通报的内容
     label = (scope_label or "").strip()
     head = f"【服务通报】{biz_date.month}月{biz_date.day}日"
     if label:
@@ -317,7 +323,7 @@ def day_copy_text(
         )
         # 每家店的月累计单独一行：通报里也要看得出是哪个店拉的口子
         per_store = []
-        for r in rows:
+        for r in live:
             bit = (
                 f"{r['name']} 触客 {int(r.get('m_touch') or 0)} · "
                 f"销量 {int(r.get('m_sold') or 0)} · 触客/销量 {r.get('m_ratio_text') or '—'}"
@@ -328,15 +334,13 @@ def day_copy_text(
             per_store.append(bit)
         if per_store:
             parts.append("本月累计 · 各店：" + "；".join(per_store))
-    weak = [r for r in rows if r.get("ratio") is not None and float(r["ratio"]) < 1]
+    weak = [r for r in live if r.get("ratio") is not None and float(r["ratio"]) < 1]
     if weak:
         bits = "、".join(
             f"{r['name']} {r['ratio_text']}"
             for r in sorted(weak, key=lambda r: float(r["ratio"]))
         )
         parts.append(f"不足 100.00% {len(weak)} 家：{bits}")
-    if silent_n:
-        parts.append(f"另有 {silent_n} 家没交日报也没触客记录")
     return "\n".join(parts) if len(parts) > 1 else ""
 
 
@@ -357,17 +361,14 @@ def _day_payload(
     quality_month = db.range_metric_totals(conn, ids, month_start, biz_date, QUALITY_CODES)
 
     rows: List[Dict[str, Any]] = []
-    silent_n = 0
+    # 全店一行：当天没交日报、没触客、没业辅登记也留行（手机销量格写「未交日报」），
+    # 不因为「全空」把门店从表里抹掉——否则看表的人会以为这家店不存在 / 数据丢了。
     for store in stores:
         sid = int(store["id"])
         touch = int(deals.get(sid, {}).get(day_key, 0) or 0)
         report = reports.get(sid)
         aux_meta = (aux.get(sid) or {}).get(day_key)
         aux_n = int((aux_meta or {}).get("n") or 0)
-        if report is None and not touch and not aux_n:
-            # 既没交日报、当天也没触客、也没业辅登记：不占表行，单独报个数
-            silent_n += 1
-            continue
         sold = int((sales.get(sid) or {}).get(PHONE_CODE, 0) or 0)
         diff = None if report is None else touch - sold
         rows.append(
@@ -498,14 +499,12 @@ def _day_payload(
         "totals": totals,
         "missing_n": len(ordered) - totals["n"],
         "missing_names": missing_names,
-        "silent_n": silent_n,
         "can_edit": _can_edit_cell(role, biz_date, today),
         "scope_label": label,
         "copy_text": day_copy_text(
             biz_date=biz_date,
             rows=ordered,
             totals=totals,
-            silent_n=silent_n,
             scope_label=label,
             month=month,
         ),
